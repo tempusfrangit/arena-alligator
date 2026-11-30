@@ -5,9 +5,9 @@
 //! waker that counts wakes. Because of this, the test alone sets the order of
 //! polls, frees, sync allocations and cancellations, and it can see which
 //! waiters a free woke. The tests count retries through `allocations_failed`.
-//! A parked waiter records one failed attempt when it queues. A woken waiter
-//! that finds no free unit records each attempt that it made before it parks
-//! again.
+//! A parked waiter records [`TestArena::PARK_ATTEMPTS`] failed attempts when it
+//! queues. A woken waiter that finds no free unit records each attempt that it
+//! made before it parks again.
 #![cfg(feature = "async-alloc")]
 
 use std::future::Future;
@@ -149,10 +149,15 @@ fn run_woken(waiters: &mut [Driven<'_, Buffer>]) -> Vec<(usize, Buffer)> {
 
 /// One-unit allocation against either arena type.
 trait TestArena: Clone + Send + Sync + 'static {
+    /// Number of failed attempts that a new waiter makes before it parks on a
+    /// full arena. The fixed loop registers first and then makes one attempt.
+    /// The buddy loop makes one attempt before it registers and one after.
+    const PARK_ATTEMPTS: u64;
+
     /// Number of failed attempts that a woken waiter makes when a different
     /// allocation takes its unit first. The fixed loop retries one time on the
-    /// wake and one more time after it re-registers. The buddy loop re-registers
-    /// first and then retries one time.
+    /// wake and one more time after it re-registers. The buddy loop retries one
+    /// time before it re-registers and one more time after.
     const LOST_RACE_ATTEMPTS: u64;
 
     fn alloc(&self) -> BoxFuture<'_, Buffer>;
@@ -162,6 +167,7 @@ trait TestArena: Clone + Send + Sync + 'static {
 }
 
 impl TestArena for AsyncFixedArena {
+    const PARK_ATTEMPTS: u64 = 1;
     const LOST_RACE_ATTEMPTS: u64 = 2;
 
     fn alloc(&self) -> BoxFuture<'_, Buffer> {
@@ -182,7 +188,8 @@ impl TestArena for AsyncFixedArena {
 }
 
 impl TestArena for AsyncBuddyArena {
-    const LOST_RACE_ATTEMPTS: u64 = 1;
+    const PARK_ATTEMPTS: u64 = 2;
+    const LOST_RACE_ATTEMPTS: u64 = 2;
 
     fn alloc(&self) -> BoxFuture<'_, Buffer> {
         Box::pin(async move { self.allocate_async(nz(UNIT)).await.unwrap() })
@@ -281,7 +288,8 @@ async fn free_reaches_exactly_one_waiter<A: TestArena>(make: fn(usize) -> A) {
     for w in &mut waiters {
         w.park();
     }
-    assert_eq!(arena.failed(), base + 4);
+    let parked = base + 4 * A::PARK_ATTEMPTS;
+    assert_eq!(arena.failed(), parked);
 
     for next in 0..4 {
         drop(held.remove(0));
@@ -298,7 +306,7 @@ async fn free_reaches_exactly_one_waiter<A: TestArena>(make: fn(usize) -> A) {
                 w.park();
             }
         }
-        assert_eq!(arena.failed(), base + 4, "a parked waiter retried");
+        assert_eq!(arena.failed(), parked, "a parked waiter retried");
     }
 
     drop(held);
@@ -325,7 +333,7 @@ async fn woken_waiter_loses_race_to_sync_allocate<A: TestArena>(make: fn(usize) 
         .try_alloc()
         .expect("slot should be free for the thief");
 
-    let after_race = base + 2 + A::LOST_RACE_ATTEMPTS;
+    let after_race = base + 2 * A::PARK_ATTEMPTS + A::LOST_RACE_ATTEMPTS;
     first.park();
     assert_eq!(
         arena.failed(),
@@ -392,7 +400,7 @@ async fn cancelled_after_wake_before_poll_hands_wake_on<A: TestArena>(make: fn(u
     );
     let buf = waiters[1].complete();
     waiters[2].park();
-    assert_eq!(arena.failed(), base + 3);
+    assert_eq!(arena.failed(), base + 3 * A::PARK_ATTEMPTS);
 
     drop(buf);
     assert_eq!(woken(&waiters), [2]);
@@ -434,7 +442,7 @@ async fn cancellations_at_front_middle_back<A: TestArena>(make: fn(usize) -> A) 
         }
     }
     assert_eq!(served, [1, 2, 4]);
-    assert_eq!(arena.failed(), base + 6);
+    assert_eq!(arena.failed(), base + 6 * A::PARK_ATTEMPTS);
 
     drop(held);
     assert_settled(&arena, 4);
@@ -467,7 +475,7 @@ async fn cancellations_then_frees_before_any_poll<A: TestArena>(make: fn(usize) 
     let done = run_woken(&mut waiters);
     assert_eq!(done.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 2, 4]);
     assert_eq!(survivor_wakes(&waiters), 3);
-    assert_eq!(arena.failed(), base + 6);
+    assert_eq!(arena.failed(), base + 6 * A::PARK_ATTEMPTS);
 
     drop(done);
     drop(held);
@@ -487,7 +495,8 @@ async fn saturated_free_causes_bounded_retries<A: TestArena>(make: fn(usize) -> 
     for w in &mut waiters {
         w.park();
     }
-    assert_eq!(arena.failed(), base + WAITERS as u64);
+    let parked = base + WAITERS as u64 * A::PARK_ATTEMPTS;
+    assert_eq!(arena.failed(), parked);
 
     drop(held.pop());
     let stolen = arena.try_alloc().unwrap();
@@ -498,7 +507,7 @@ async fn saturated_free_causes_bounded_retries<A: TestArena>(make: fn(usize) -> 
             w.park();
         }
     }
-    let after_race = base + WAITERS as u64 + A::LOST_RACE_ATTEMPTS;
+    let after_race = parked + A::LOST_RACE_ATTEMPTS;
     assert_eq!(total_wakes(&waiters), 1, "wake storm after a stolen free");
     assert_eq!(arena.failed(), after_race);
 
@@ -529,7 +538,8 @@ async fn timeouts_leave_arena_usable<A: TestArena>(make: fn(usize) -> A) {
             tokio::spawn(async move { tokio::time::timeout(ms(10 * i), arena.alloc()).await.ok() })
         })
         .collect();
-    while arena.failed() < base + 4 {
+    let parked = base + 4 * A::PARK_ATTEMPTS;
+    while arena.failed() < parked {
         tokio::task::yield_now().await;
     }
 
@@ -549,7 +559,7 @@ async fn timeouts_leave_arena_usable<A: TestArena>(make: fn(usize) -> A) {
     for handle in handles {
         assert!(handle.await.unwrap().is_none());
     }
-    assert_eq!(arena.failed(), base + 4, "expired waiters retried");
+    assert_eq!(arena.failed(), parked, "expired waiters retried");
 
     drop(served);
     drop(held);
@@ -639,7 +649,7 @@ async fn buddy_free_fans_out_to_lower_orders() {
     assert_eq!(woken(&waiters), [0, 1, 2, 3]);
     let done = run_woken(&mut waiters);
     assert_eq!(done.len(), 4);
-    assert_eq!(arena.failed(), base + 4);
+    assert_eq!(arena.failed(), base + 4 * AsyncBuddyArena::PARK_ATTEMPTS);
     assert_eq!(arena.metrics().bytes_live, UNIT * 15);
 
     drop(done);
@@ -655,7 +665,7 @@ async fn buddy_free_fans_out_to_lower_orders() {
 async fn buddy_fan_out_is_bounded_by_delivery_cap() {
     let arena = buddy_orders(10);
     let held = arena.allocate(nz(UNIT << 10)).unwrap();
-    let base = arena.failed();
+    let parked = arena.failed() + 10 * AsyncBuddyArena::PARK_ATTEMPTS;
     let mut waiters: Vec<Driven<'_, Buffer>> = (0..10u32)
         .rev()
         .map(|order| -> Driven<'_, Buffer> {
@@ -673,7 +683,7 @@ async fn buddy_fan_out_is_bounded_by_delivery_cap() {
     assert_eq!(woken(&waiters).len(), BUDDY_DELIVERY_CAP);
     let done = run_woken(&mut waiters);
     assert_eq!(done.len(), BUDDY_DELIVERY_CAP);
-    assert_eq!(arena.failed(), base + 10, "a woken waiter did not fit");
+    assert_eq!(arena.failed(), parked, "a woken waiter did not fit");
     let left_over: Vec<_> = (0..waiters.len())
         .filter(|&i| waiters[i].is_pending())
         .collect();
@@ -684,7 +694,7 @@ async fn buddy_fan_out_is_bounded_by_delivery_cap() {
     assert_eq!(woken(&waiters), left_over);
     let rest = run_woken(&mut waiters);
     assert_eq!(rest.len(), left_over.len());
-    assert_eq!(arena.failed(), base + 10);
+    assert_eq!(arena.failed(), parked);
 
     drop(rest);
     assert_eq!(arena.metrics().bytes_live, 0);

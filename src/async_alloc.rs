@@ -51,6 +51,9 @@ pub trait Waiter: Send + Sync + 'static {
 /// Buddy arenas have per-order block sizes. Waiters register at the order
 /// matching their request, and wakes target the best candidate order via
 /// scoring.
+///
+/// The allocation loop makes one attempt before it registers. A request
+/// that finds a free block does not call [`register`](BuddyWaiter::register).
 pub trait BuddyWaiter: Send + Sync + 'static {
     /// Future returned when a waiter registers interest.
     type Registration: WaitRegistration;
@@ -737,6 +740,11 @@ where
     F: FnMut() -> Option<T>,
 {
     loop {
+        // This attempt keeps a request that finds a free block off the waiter
+        // queue. A registration costs a channel, an entry and the queue lock.
+        if let Some(value) = try_allocate() {
+            return value;
+        }
         let registration = waiters.register(order);
         tokio::pin!(registration);
         registration.as_mut().prepare();
@@ -1482,7 +1490,9 @@ mod tests {
             .build_async_with(waiters.clone())
             .unwrap(),
         );
-        let buf = arena.allocate(NonZeroUsize::new(2048).unwrap()).unwrap();
+        // The held block covers the arena. A free block lets the first attempt
+        // succeed with no registration, and the wait below then never ends.
+        let buf = arena.allocate(NonZeroUsize::new(4096).unwrap()).unwrap();
 
         let baseline = waiters.registrations();
         let arena2 = Arc::clone(&arena);
@@ -1727,7 +1737,8 @@ mod tests {
             .build_async_with(waiters.clone())
             .unwrap(),
         );
-        let buf = arena.allocate(NonZeroUsize::new(2048).unwrap()).unwrap();
+        // The held block covers the arena, so the request must call `register`.
+        let buf = arena.allocate(NonZeroUsize::new(4096).unwrap()).unwrap();
 
         let baseline = waiters.registrations();
         let arena2 = Arc::clone(&arena);
@@ -2395,10 +2406,11 @@ mod tests {
     }
 
     /// Two waiters that always fail, with a run of `MAX_DELIVERIES_PER_WAKE * 4`
-    /// tombstones between them. Each free must cause one retry only. The woken
-    /// waiter re-queues behind the other waiter, so the next free must reach the
-    /// other waiter behind the tombstones. A free must not fan out into more
-    /// wakes among the parked waiters.
+    /// tombstones between them. Each free must cause one retry only. A retry
+    /// makes two failed attempts: one before the waiter registers again and one
+    /// after. The woken waiter re-queues behind the other waiter, so the next
+    /// free must reach the other waiter behind the tombstones. A free must not
+    /// fan out into more wakes among the parked waiters.
     #[tokio::test(flavor = "current_thread")]
     async fn buddy_each_free_past_tombstones_causes_one_retry() {
         let waiters = Arc::new(NotifyWaiters::new(1));
@@ -2442,7 +2454,7 @@ mod tests {
             }
             assert_eq!(
                 retries.load(AtomicOrdering::Relaxed) - baseline,
-                free,
+                2 * free,
                 "free {free} did not cause exactly one retry"
             );
             assert_eq!(slot.count.load(Ordering::Acquire), 2);
@@ -2475,7 +2487,12 @@ mod tests {
             })
         }
 
-        // Each parked waiter records one failed allocation after it queues.
+        // A waiter that parks records two failed allocations, one before it
+        // queues and one after. A woken waiter that loses its block parks again
+        // with the same two failures. Each wait below must count both, or it
+        // ends before the last waiter queues.
+        const PARK_FAILURES: u64 = 2;
+
         async fn wait_for_failures(arena: &AsyncBuddyArena, expected: u64) {
             while arena.metrics().allocations_failed < expected {
                 tokio::task::yield_now().await;
@@ -2491,9 +2508,9 @@ mod tests {
             let held = arena.allocate(nz(BLOCK)).unwrap();
 
             let first = spawn_waiter(&arena);
-            wait_for_failures(&arena, 1).await;
+            wait_for_failures(&arena, PARK_FAILURES).await;
             let cancelled: Vec<_> = (0..n).map(|_| spawn_waiter(&arena)).collect();
-            wait_for_failures(&arena, n as u64 + 1).await;
+            wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 1)).await;
             for handle in &cancelled {
                 handle.abort();
             }
@@ -2501,7 +2518,7 @@ mod tests {
                 assert!(handle.await.unwrap_err().is_cancelled());
             }
             let live = spawn_waiter(&arena);
-            wait_for_failures(&arena, n as u64 + 2).await;
+            wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 2)).await;
             (arena, held, first, live)
         }
 
@@ -2515,7 +2532,7 @@ mod tests {
 
                 drop(held);
                 let stolen = arena.allocate(nz(BLOCK)).unwrap();
-                wait_for_failures(&arena, n as u64 + 3).await;
+                wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 3)).await;
                 drop(stolen);
 
                 timeout(Duration::from_secs(2), live)
@@ -2645,7 +2662,12 @@ mod tests {
 
         for round in 0..10 {
             let size = if round % 2 == 0 { 2048 } else { 512 };
-            let buf = arena.allocate(NonZeroUsize::new(size).unwrap()).unwrap();
+            // The round fills the arena with blocks of its size, so the request
+            // must wait for the free of one of them.
+            let mut held = Vec::new();
+            while let Ok(buf) = arena.allocate(NonZeroUsize::new(size).unwrap()) {
+                held.push(buf);
+            }
 
             let baseline = waiters.registrations();
             let a = Arc::clone(&arena);
@@ -2657,13 +2679,14 @@ mod tests {
             });
 
             waiters.wait_for_registrations(baseline + 1).await;
-            drop(buf);
+            drop(held.pop());
 
             let cap = timeout(Duration::from_secs(2), handle)
                 .await
                 .expect("waiter should not deadlock")
                 .expect("task should not panic");
             assert_eq!(cap, size);
+            drop(held);
         }
     }
 
