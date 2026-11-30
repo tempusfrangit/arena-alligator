@@ -112,7 +112,11 @@ impl AtomicBitmap {
         debug_assert!(slot < self.slot_count, "slot index out of bounds");
         let word_idx = slot / BITS_PER_WORD;
         let mask = (1 as Word) << (slot % BITS_PER_WORD) as u32;
-        let prev = self.words[word_idx].0.fetch_or(mask, Ordering::Release);
+        // SeqCst: after this write the free reads the count of async
+        // waiters, and a waiter writes that count and then reads this word.
+        // The write and the count read need one total order with the fence
+        // of the waiter, or the two sides can miss each other.
+        let prev = self.words[word_idx].0.fetch_or(mask, Ordering::SeqCst);
         debug_assert!(prev & mask == 0, "double free");
     }
 
@@ -264,7 +268,8 @@ impl AtomicBitmap {
     ///
     /// The scan load is Relaxed: a stale read just means a wasted fetch_and
     /// that harmlessly fails the `prev & mask` check. The fetch_and(AcqRel)
-    /// on success is the real acquire edge that pairs with free's Release.
+    /// on success is the real acquire edge that pairs with the write of the
+    /// free.
     #[inline]
     fn try_claim_word(word: &AtomicWord, base: usize) -> Option<usize> {
         loop {
