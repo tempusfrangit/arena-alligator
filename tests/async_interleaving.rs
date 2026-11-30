@@ -729,3 +729,62 @@ async fn buddy_free_fans_out_to_each_of_ten_orders() {
     assert_eq!(arena.metrics().bytes_live, 0);
     assert_eq!(arena.metrics().largest_free_block, UNIT << 10);
 }
+
+// -- Buddy split --
+
+/// 8 waiters for one unit each, parked on a held block of 8 units. The free
+/// of that block wakes one waiter. That waiter splits the block, and each
+/// block that a split makes available wakes one more waiter. Each waiter gets
+/// its unit with one wake and no failed retry.
+#[tokio::test(start_paused = true)]
+async fn buddy_split_wakes_one_waiter_for_each_block_it_frees() {
+    let arena = buddy_orders(3);
+    let held = arena.allocate(nz(UNIT << 3)).unwrap();
+    let parked = arena.failed() + 8 * AsyncBuddyArena::PARK_ATTEMPTS;
+    let mut waiters: Vec<Driven<'_, Buffer>> = (0..8).map(|_| Driven::new(arena.alloc())).collect();
+    for w in &mut waiters {
+        w.park();
+    }
+
+    drop(held);
+    assert_eq!(woken(&waiters), [0]);
+    let first = waiters[0].complete();
+    assert_eq!(woken(&waiters), [1, 2, 3]);
+    let done = run_woken(&mut waiters);
+    assert_eq!(done.len(), 7);
+    assert_eq!(arena.failed(), parked, "a woken waiter found no unit");
+    assert_eq!(total_wakes(&waiters), 8);
+
+    drop(first);
+    drop(done);
+    assert_settled(&arena, 8);
+}
+
+/// Two waiters for one unit each, parked on a held block of 4 units. The free
+/// of that block wakes the first waiter. A sync allocation takes the block
+/// before that waiter runs, and splits it. The split must wake the second
+/// waiter, because 3 units are free.
+#[tokio::test(start_paused = true)]
+async fn buddy_split_by_sync_allocate_wakes_parked_waiter() {
+    let arena = buddy_orders(2);
+    let held = arena.allocate(nz(UNIT << 2)).unwrap();
+    let mut first = Driven::new(arena.alloc());
+    let mut second = Driven::new(arena.alloc());
+    first.park();
+    second.park();
+
+    drop(held);
+    assert!(first.woken());
+    assert!(!second.woken());
+    let stolen = arena.try_alloc().unwrap();
+    assert!(
+        second.woken(),
+        "the split left a waiter parked beside free units"
+    );
+    let served = [first.complete(), second.complete()];
+    assert_eq!(arena.bytes_live(), 3 * UNIT);
+
+    drop(stolen);
+    drop(served);
+    assert_settled(&arena, 4);
+}
