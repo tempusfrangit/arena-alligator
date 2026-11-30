@@ -6,8 +6,7 @@ use core::future::Future;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -15,7 +14,8 @@ use tokio::sync::futures::OwnedNotified;
 use tokio::sync::oneshot;
 
 use crate::buffer::Buffer;
-use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
+use crate::sync::Mutex;
+use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use crate::sync::cell::UnsafeCell;
 use crate::{BuddyArena, FixedArena};
 
@@ -51,6 +51,9 @@ pub trait Waiter: Send + Sync + 'static {
 /// Buddy arenas have per-order block sizes. Waiters register at the order
 /// matching their request, and wakes target the best candidate order via
 /// scoring.
+///
+/// The allocation loop makes one attempt before it registers. A request
+/// that finds a free block does not call [`register`](BuddyWaiter::register).
 pub trait BuddyWaiter: Send + Sync + 'static {
     /// Future returned when a waiter registers interest.
     type Registration: WaitRegistration;
@@ -390,6 +393,11 @@ impl NotifyWaitersInner {
     }
 
     fn buddy_wake(&self, freed_order: usize) {
+        // See `wake` of the fixed arena: loom needs this fence to see the
+        // order that the SeqCst loads in `score_orders` have against the
+        // fence in the wait loop.
+        #[cfg(loom)]
+        fence(Ordering::SeqCst);
         let candidates = self.score_orders(freed_order);
         let mut delivered: usize = 0;
 
@@ -587,30 +595,18 @@ impl BuddyRegistration {
         let Some(entry) = &self.entry else {
             return;
         };
-        let slot = &self.waiters.buddy_orders[self.order];
-        // The queue lock serializes this cancellation with prepare and wake, so an
-        // older repair cannot overwrite the timestamp of a newer queue state.
-        let mut queue = slot.queue.lock().unwrap();
-        let tx = if let Some(tx) = entry.claim(REVOKED) {
-            slot.count.fetch_sub(1, Ordering::Release);
-            // Cancellation takes each revoked sender under this lock. Because of this,
-            // the removal of the stale prefix cannot invoke wakers or scan old
-            // tombstones more than one time.
-            while queue
-                .front()
-                .is_some_and(|head| head.state.load(AtomicOrdering::Relaxed) != LIVE)
-            {
-                queue.pop_front();
-            }
-            self.waiters.update_head_timestamp(&queue, self.order);
-            Some(tx)
-        } else {
-            None
-        };
-        drop(queue);
-        // The sender drop closes the channel, and that can invoke a waker that
-        // reenters this queue.
-        drop(tx);
+        // This path takes no queue lock, so the revoked entry stays in the
+        // queue and the head timestamp does not change. A subsequent prepare
+        // or wake on this order removes the entry. Each of them has the lock
+        // for its own work.
+        if let Some(tx) = entry.claim(REVOKED) {
+            self.waiters.buddy_orders[self.order]
+                .count
+                .fetch_sub(1, Ordering::Release);
+            // The sender drop closes the channel, and that can invoke a waker
+            // that reads the count.
+            drop(tx);
+        }
     }
 }
 
@@ -622,14 +618,19 @@ impl WaitRegistration for BuddyRegistration {
         {
             let slot = &this.waiters.buddy_orders[this.order];
             let mut queue = slot.queue.lock().unwrap();
-            queue.push_back(entry);
-            let prev = slot.count.fetch_add(1, Ordering::Release);
-            if prev == 0
-                && let Some(e) = &this.entry
+            // Cancellation takes no lock, so it leaves revoked entries in the
+            // queue. This path removes the revoked entries at the head, one
+            // pop for each, and stores the head timestamp. A pop drops no
+            // sender. The cancellation that revokes an entry takes its sender.
+            while queue
+                .front()
+                .is_some_and(|head| head.state.load(AtomicOrdering::Relaxed) != LIVE)
             {
-                slot.head_timestamp
-                    .store(e.timestamp, AtomicOrdering::Release);
+                queue.pop_front();
             }
+            queue.push_back(entry);
+            slot.count.fetch_add(1, Ordering::Release);
+            this.waiters.update_head_timestamp(&queue, this.order);
             this.registered = true;
         }
     }
@@ -676,10 +677,23 @@ impl Drop for BuddyRegistration {
         // already fans out across candidate orders at free time), and
         // re-broadcasting from re-registering waiters turns one free into a
         // perpetual wake storm under saturation.
-        if let Some(freed) = self.rx.take().and_then(|mut rx| rx.try_recv().ok()) {
+        if let Some(freed) = self.rx.take().and_then(|mut rx| take_unused_wake(&mut rx)) {
             self.waiters.buddy_wake(freed);
         }
     }
+}
+
+/// Takes a wake that a registration got and did not use.
+///
+/// `close()` comes before `try_recv()`. Without it, a send can complete after
+/// `try_recv()` finds no value and before the receiver drops. That send
+/// succeeds, the receiver drop discards the value, and no code forwards the
+/// wake. After `close()`, a send that is not complete fails, and the wake loop
+/// continues with the next entry. A value that is already in the channel stays
+/// readable.
+fn take_unused_wake(rx: &mut oneshot::Receiver<usize>) -> Option<usize> {
+    rx.close();
+    rx.try_recv().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +738,11 @@ where
     F: FnMut() -> Option<T>,
 {
     loop {
+        // This attempt keeps a request that finds a free block off the waiter
+        // queue. A registration costs a channel, an entry and the queue lock.
+        if let Some(value) = try_allocate() {
+            return value;
+        }
         let registration = waiters.register(order);
         tokio::pin!(registration);
         registration.as_mut().prepare();
@@ -1469,7 +1488,9 @@ mod tests {
             .build_async_with(waiters.clone())
             .unwrap(),
         );
-        let buf = arena.allocate(NonZeroUsize::new(2048).unwrap()).unwrap();
+        // The held block covers the arena. A free block lets the first attempt
+        // succeed with no registration, and the wait below then never ends.
+        let buf = arena.allocate(NonZeroUsize::new(4096).unwrap()).unwrap();
 
         let baseline = waiters.registrations();
         let arena2 = Arc::clone(&arena);
@@ -1714,7 +1735,8 @@ mod tests {
             .build_async_with(waiters.clone())
             .unwrap(),
         );
-        let buf = arena.allocate(NonZeroUsize::new(2048).unwrap()).unwrap();
+        // The held block covers the arena, so the request must call `register`.
+        let buf = arena.allocate(NonZeroUsize::new(4096).unwrap()).unwrap();
 
         let baseline = waiters.registrations();
         let arena2 = Arc::clone(&arena);
@@ -2382,12 +2404,13 @@ mod tests {
     }
 
     /// Two waiters that always fail, with a run of `MAX_DELIVERIES_PER_WAKE * 4`
-    /// tombstones between them. Each free must cause one retry only. The woken
-    /// waiter re-queues behind the other waiter, so the next free must reach the
-    /// other waiter behind the tombstones. A free must not fan out into more
-    /// wakes among the parked waiters.
+    /// tombstones between them. Each free must cause one retry only. A retry
+    /// makes two failed attempts: one before the waiter registers again and one
+    /// after. The first woken waiter re-queues behind the other waiter, and its
+    /// registration removes the run of tombstones. A free must not fan out
+    /// into more wakes among the parked waiters.
     #[tokio::test(flavor = "current_thread")]
-    async fn buddy_each_free_past_tombstones_causes_one_retry() {
+    async fn buddy_each_free_causes_one_retry_with_tombstones_queued() {
         let waiters = Arc::new(NotifyWaiters::new(1));
         let retries = Arc::new(AtomicUsize::new(0));
         let spawn_failing = |waiters: &Arc<NotifyWaiters>| {
@@ -2429,10 +2452,11 @@ mod tests {
             }
             assert_eq!(
                 retries.load(AtomicOrdering::Relaxed) - baseline,
-                free,
+                2 * free,
                 "free {free} did not cause exactly one retry"
             );
             assert_eq!(slot.count.load(Ordering::Acquire), 2);
+            assert_eq!(slot.queue.lock().unwrap().len(), 2);
         }
 
         first.abort();
@@ -2462,7 +2486,12 @@ mod tests {
             })
         }
 
-        // Each parked waiter records one failed allocation after it queues.
+        // A waiter that parks records two failed allocations, one before it
+        // queues and one after. A woken waiter that loses its block parks again
+        // with the same two failures. Each wait below must count both, or it
+        // ends before the last waiter queues.
+        const PARK_FAILURES: u64 = 2;
+
         async fn wait_for_failures(arena: &AsyncBuddyArena, expected: u64) {
             while arena.metrics().allocations_failed < expected {
                 tokio::task::yield_now().await;
@@ -2478,9 +2507,9 @@ mod tests {
             let held = arena.allocate(nz(BLOCK)).unwrap();
 
             let first = spawn_waiter(&arena);
-            wait_for_failures(&arena, 1).await;
+            wait_for_failures(&arena, PARK_FAILURES).await;
             let cancelled: Vec<_> = (0..n).map(|_| spawn_waiter(&arena)).collect();
-            wait_for_failures(&arena, n as u64 + 1).await;
+            wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 1)).await;
             for handle in &cancelled {
                 handle.abort();
             }
@@ -2488,13 +2517,13 @@ mod tests {
                 assert!(handle.await.unwrap_err().is_cancelled());
             }
             let live = spawn_waiter(&arena);
-            wait_for_failures(&arena, n as u64 + 2).await;
+            wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 2)).await;
             (arena, held, first, live)
         }
 
-        /// A sync allocation takes the block before the woken waiter, and the
-        /// waiter re-queues at the back. The free of that sync allocation must
-        /// reach the waiter behind the run.
+        /// A sync allocation takes the block before the woken waiter. The
+        /// waiter re-queues at the back, and its registration removes the run.
+        /// The free of that sync allocation must reach the other live waiter.
         #[tokio::test(flavor = "current_thread")]
         async fn requeued_waiter_does_not_strand_successor() {
             for n in [MAX_DELIVERIES_PER_WAKE, 64] {
@@ -2502,7 +2531,7 @@ mod tests {
 
                 drop(held);
                 let stolen = arena.allocate(nz(BLOCK)).unwrap();
-                wait_for_failures(&arena, n as u64 + 3).await;
+                wait_for_failures(&arena, PARK_FAILURES * (n as u64 + 3)).await;
                 drop(stolen);
 
                 timeout(Duration::from_secs(2), live)
@@ -2632,7 +2661,12 @@ mod tests {
 
         for round in 0..10 {
             let size = if round % 2 == 0 { 2048 } else { 512 };
-            let buf = arena.allocate(NonZeroUsize::new(size).unwrap()).unwrap();
+            // The round fills the arena with blocks of its size, so the request
+            // must wait for the free of one of them.
+            let mut held = Vec::new();
+            while let Ok(buf) = arena.allocate(NonZeroUsize::new(size).unwrap()) {
+                held.push(buf);
+            }
 
             let baseline = waiters.registrations();
             let a = Arc::clone(&arena);
@@ -2644,13 +2678,14 @@ mod tests {
             });
 
             waiters.wait_for_registrations(baseline + 1).await;
-            drop(buf);
+            drop(held.pop());
 
             let cap = timeout(Duration::from_secs(2), handle)
                 .await
                 .expect("waiter should not deadlock")
                 .expect("task should not panic");
             assert_eq!(cap, size);
+            drop(held);
         }
     }
 
@@ -2682,32 +2717,102 @@ mod tests {
             assert_eq!(slot.head_timestamp.load(AtomicOrdering::Acquire), timestamp);
         }
 
-        fn head_cancellation(revoke: bool) {
+        fn queue_len(waiters: &NotifyWaiters, order: usize) -> usize {
+            waiters.inner.buddy_orders[order]
+                .queue
+                .lock()
+                .unwrap()
+                .len()
+        }
+
+        fn head_state(waiters: &NotifyWaiters) -> u8 {
+            waiters.inner.buddy_orders[0].queue.lock().unwrap()[0]
+                .state
+                .load(AtomicOrdering::Acquire)
+        }
+
+        struct HeadCancelled {
+            waiters: NotifyWaiters,
+            next: BuddyRegistration,
+            competitor: BuddyRegistration,
+        }
+
+        fn cancel_head(revoke: bool) -> HeadCancelled {
             let waiters = NotifyWaiters::new(2);
             let mut head = Some(register_at(&waiters, 0, 100_000));
-            let mut next = register_at(&waiters, 0, 900_000);
-            let _competitor = register_at(&waiters, 1, 500_000);
+            let next = register_at(&waiters, 0, 900_000);
+            let competitor = register_at(&waiters, 1, 500_000);
             assert_eq!(waiters.inner.score_orders(1), [0, 1]);
 
             cancel(&mut head, revoke);
 
-            assert_slot(&waiters, 1, 900_000);
-            assert_eq!(waiters.inner.score_orders(1), [1, 0]);
+            // The cancellation takes no lock, so the revoked head and its
+            // timestamp stay. The stale timestamp keeps order 0 first.
+            assert_slot(&waiters, 1, 100_000);
+            assert_eq!(queue_len(&waiters, 0), 2);
+            assert_eq!(head_state(&waiters), REVOKED);
+            assert_eq!(waiters.inner.score_orders(1), [0, 1]);
             drop(head);
-            assert_slot(&waiters, 1, 900_000);
+            assert_slot(&waiters, 1, 100_000);
+            assert_eq!(queue_len(&waiters, 0), 2);
+            HeadCancelled {
+                waiters,
+                next,
+                competitor,
+            }
+        }
+
+        fn head_cancellation_then_prepare(revoke: bool) {
+            let HeadCancelled {
+                waiters,
+                mut next,
+                competitor: _competitor,
+            } = cancel_head(revoke);
+
+            let _late = register_at(&waiters, 0, 950_000);
+
+            assert_slot(&waiters, 2, 900_000);
+            assert_eq!(queue_len(&waiters, 0), 2);
+            assert_eq!(waiters.inner.score_orders(1), [1, 0]);
             waiters.inner.buddy_wake(0);
             assert_eq!(next.rx.as_mut().unwrap().try_recv(), Ok(0));
+            assert_slot(&waiters, 1, 950_000);
+            assert_eq!(queue_len(&waiters, 0), 1);
+        }
+
+        fn head_cancellation_then_wake(revoke: bool) {
+            let HeadCancelled {
+                waiters,
+                mut next,
+                competitor: _competitor,
+            } = cancel_head(revoke);
+
+            waiters.inner.buddy_wake(0);
+
+            assert_eq!(next.rx.as_mut().unwrap().try_recv(), Ok(0));
             assert_slot(&waiters, 0, NO_WAITERS_TIMESTAMP);
+            assert_eq!(queue_len(&waiters, 0), 0);
+            assert_eq!(waiters.inner.score_orders(1), [1]);
         }
 
         #[test]
-        fn revoke_head_repairs_timestamp_and_score() {
-            head_cancellation(true);
+        fn revoke_head_keeps_stale_timestamp_until_prepare() {
+            head_cancellation_then_prepare(true);
         }
 
         #[test]
-        fn drop_head_repairs_timestamp_and_score() {
-            head_cancellation(false);
+        fn drop_head_keeps_stale_timestamp_until_prepare() {
+            head_cancellation_then_prepare(false);
+        }
+
+        #[test]
+        fn revoke_head_keeps_stale_timestamp_until_wake() {
+            head_cancellation_then_wake(true);
+        }
+
+        #[test]
+        fn drop_head_keeps_stale_timestamp_until_wake() {
+            head_cancellation_then_wake(false);
         }
 
         fn nonhead_cancellation(revoke: bool) {
@@ -2737,62 +2842,260 @@ mod tests {
             nonhead_cancellation(false);
         }
 
-        fn last_cancellation(revoke: bool) {
+        fn cancel_last(revoke: bool) -> (NotifyWaiters, Option<BuddyRegistration>) {
             let waiters = NotifyWaiters::new(1);
             let mut last = Some(register_at(&waiters, 0, 100));
 
             cancel(&mut last, revoke);
 
-            assert_slot(&waiters, 0, NO_WAITERS_TIMESTAMP);
-            assert!(
-                waiters.inner.buddy_orders[0]
-                    .queue
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_slot(&waiters, 0, 100);
+            assert_eq!(queue_len(&waiters, 0), 1);
+            assert_eq!(head_state(&waiters), REVOKED);
+            // A zero count keeps the stale timestamp out of scoring.
+            assert!(waiters.inner.score_orders(0).is_empty());
+            (waiters, last)
+        }
+
+        fn last_cancellation_then_prepare(revoke: bool) {
+            let (waiters, last) = cancel_last(revoke);
+
             let _replacement = register_at(&waiters, 0, 200);
+
+            assert_slot(&waiters, 1, 200);
+            assert_eq!(queue_len(&waiters, 0), 1);
+            assert_eq!(waiters.inner.score_orders(0), [0]);
             drop(last);
             assert_slot(&waiters, 1, 200);
+            assert_eq!(queue_len(&waiters, 0), 1);
+        }
+
+        fn last_cancellation_then_wake(revoke: bool) {
+            let (waiters, _last) = cancel_last(revoke);
+
+            // Scoring skips the order because its count is zero. The wake
+            // does not visit the queue, so the revoked entry stays.
+            waiters.inner.buddy_wake(0);
+
+            assert_slot(&waiters, 0, 100);
+            assert_eq!(queue_len(&waiters, 0), 1);
+            let mut replacement = register_at(&waiters, 0, 200);
+            assert_slot(&waiters, 1, 200);
+            assert_eq!(queue_len(&waiters, 0), 1);
+            waiters.inner.buddy_wake(0);
+            assert_eq!(replacement.rx.as_mut().unwrap().try_recv(), Ok(0));
+            assert_slot(&waiters, 0, NO_WAITERS_TIMESTAMP);
+            assert_eq!(queue_len(&waiters, 0), 0);
         }
 
         #[test]
-        fn revoke_last_resets_timestamp() {
-            last_cancellation(true);
+        fn revoke_last_keeps_stale_timestamp_until_prepare() {
+            last_cancellation_then_prepare(true);
         }
 
         #[test]
-        fn drop_last_resets_timestamp() {
-            last_cancellation(false);
+        fn drop_last_keeps_stale_timestamp_until_prepare() {
+            last_cancellation_then_prepare(false);
         }
 
-        fn tombstone_chain(revoke: bool) {
+        #[test]
+        fn revoke_last_is_skipped_by_wake() {
+            last_cancellation_then_wake(true);
+        }
+
+        #[test]
+        fn drop_last_is_skipped_by_wake() {
+            last_cancellation_then_wake(false);
+        }
+
+        const CHAIN: usize = MAX_DELIVERIES_PER_WAKE * 2;
+
+        fn cancel_head_of_tombstone_chain(revoke: bool) -> (NotifyWaiters, BuddyRegistration) {
             let waiters = NotifyWaiters::new(1);
             let mut head = Some(register_at(&waiters, 0, 100));
-            for timestamp in 0..(MAX_DELIVERIES_PER_WAKE * 2) {
+            // The tombstone timestamps are older than every live timestamp, so
+            // a timestamp read from a tombstone fails the assertions.
+            for timestamp in 0..CHAIN {
                 let mut tombstone = Some(register_at(&waiters, 0, timestamp as u64));
                 cancel(&mut tombstone, revoke);
             }
-            let mut survivor = register_at(&waiters, 0, 300);
+            let survivor = register_at(&waiters, 0, 300);
             assert_slot(&waiters, 2, 100);
+            assert_eq!(queue_len(&waiters, 0), CHAIN + 2);
 
             cancel(&mut head, revoke);
 
-            assert_slot(&waiters, 1, 300);
-            assert_eq!(waiters.inner.buddy_orders[0].queue.lock().unwrap().len(), 1);
+            assert_slot(&waiters, 1, 100);
+            assert_eq!(queue_len(&waiters, 0), CHAIN + 2);
+            assert_eq!(head_state(&waiters), REVOKED);
+            drop(head);
+            assert_slot(&waiters, 1, 100);
+            assert_eq!(queue_len(&waiters, 0), CHAIN + 2);
+            (waiters, survivor)
+        }
+
+        fn tombstone_chain_then_prepare(revoke: bool) {
+            let (waiters, mut survivor) = cancel_head_of_tombstone_chain(revoke);
+
+            let _late = register_at(&waiters, 0, 400);
+
+            assert_slot(&waiters, 2, 300);
+            assert_eq!(queue_len(&waiters, 0), 2);
+            assert_eq!(waiters.inner.score_orders(0), [0]);
             waiters.inner.buddy_wake(0);
             assert_eq!(survivor.rx.as_mut().unwrap().try_recv(), Ok(0));
+            assert_slot(&waiters, 1, 400);
+            assert_eq!(queue_len(&waiters, 0), 1);
+        }
+
+        fn tombstone_chain_then_wake(revoke: bool) {
+            let (waiters, mut survivor) = cancel_head_of_tombstone_chain(revoke);
+
+            waiters.inner.buddy_wake(0);
+
+            assert_eq!(survivor.rx.as_mut().unwrap().try_recv(), Ok(0));
             assert_slot(&waiters, 0, NO_WAITERS_TIMESTAMP);
+            assert_eq!(queue_len(&waiters, 0), 0);
         }
 
         #[test]
-        fn revoke_head_clears_tombstone_chain() {
-            tombstone_chain(true);
+        fn revoke_head_keeps_tombstone_chain_until_prepare() {
+            tombstone_chain_then_prepare(true);
         }
 
         #[test]
-        fn drop_head_clears_tombstone_chain() {
-            tombstone_chain(false);
+        fn drop_head_keeps_tombstone_chain_until_prepare() {
+            tombstone_chain_then_prepare(false);
+        }
+
+        #[test]
+        fn revoke_head_keeps_tombstone_chain_until_wake() {
+            tombstone_chain_then_wake(true);
+        }
+
+        #[test]
+        fn drop_head_keeps_tombstone_chain_until_wake() {
+            tombstone_chain_then_wake(false);
+        }
+
+        /// The recovery must close the channel before it reads. If it only
+        /// reads, a send can complete after the read, and the receiver drop
+        /// then discards the value.
+        #[test]
+        fn unused_wake_recovery_closes_the_channel_before_the_read() {
+            let (tx, mut rx) = oneshot::channel();
+            assert_eq!(take_unused_wake(&mut rx), None);
+            assert_eq!(tx.send(7), Err(7), "a send after the recovery must fail");
+        }
+
+        #[test]
+        fn unused_wake_recovery_returns_a_delivered_wake() {
+            let (tx, mut rx) = oneshot::channel();
+            tx.send(7).unwrap();
+            assert_eq!(take_unused_wake(&mut rx), Some(7));
+        }
+
+        /// One thread runs a wake while another thread drops the head of the
+        /// queue. In each order of events, the waiter behind the head must get
+        /// the wake. The spin delays move the drop across the wake, because
+        /// the window between the claim of the head and the send is a few
+        /// instructions wide. The run ends after `ROUNDS` rounds or after
+        /// `BUDGET`, so a machine with few free cores does fewer rounds. Miri
+        /// has its own scheduler, and a small number of rounds is sufficient
+        /// for its data race checks.
+        #[test]
+        fn drop_that_races_a_wake_does_not_lose_the_wake() {
+            const ROUNDS: usize = if cfg!(miri) { 200 } else { 100_000 };
+            const BUDGET: Duration = Duration::from_secs(2);
+            const DROP_DELAYS: usize = 128;
+            const WAKE_DELAYS: usize = 4;
+            const WAKE_DELAY_STEP: usize = 32;
+            const SPINS_BEFORE_YIELD: usize = 10_000;
+
+            fn spin(count: usize) {
+                for _ in 0..count {
+                    core::hint::spin_loop();
+                }
+            }
+
+            // Returns false if `stop` becomes true before `ready`. A thread
+            // that panics makes `stop` true for the other thread, so no wait
+            // continues without end.
+            fn wait_until(ready: impl Fn() -> bool, stop: impl Fn() -> bool) -> bool {
+                let mut spins = 0;
+                loop {
+                    if ready() {
+                        return true;
+                    }
+                    if stop() {
+                        return false;
+                    }
+                    if spins < SPINS_BEFORE_YIELD {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            struct StopOnDrop<'a>(&'a AtomicUsize);
+
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(1, Ordering::Release);
+                }
+            }
+
+            let handoff: Mutex<Option<BuddyRegistration>> = Mutex::new(None);
+            let round = AtomicUsize::new(0);
+            let dropped = AtomicUsize::new(0);
+            let stop = AtomicUsize::new(0);
+            let started = std::time::Instant::now();
+            let mut lost = 0;
+            std::thread::scope(|scope| {
+                let dropper = scope.spawn(|| {
+                    for current in 1.. {
+                        let published = wait_until(
+                            || round.load(Ordering::Acquire) == current,
+                            || stop.load(Ordering::Acquire) != 0,
+                        );
+                        if !published {
+                            return;
+                        }
+                        let head = handoff.lock().unwrap().take();
+                        spin(current % DROP_DELAYS);
+                        drop(head);
+                        dropped.store(current, Ordering::Release);
+                    }
+                });
+                let _stop = StopOnDrop(&stop);
+                for current in 1..=ROUNDS {
+                    if !cfg!(miri) && started.elapsed() > BUDGET {
+                        break;
+                    }
+                    let waiters = NotifyWaiters::new(1);
+                    let head = register_at(&waiters, 0, 100);
+                    let mut next = register_at(&waiters, 0, 200);
+                    *handoff.lock().unwrap() = Some(head);
+                    round.store(current, Ordering::Release);
+                    spin(current / DROP_DELAYS % WAKE_DELAYS * WAKE_DELAY_STEP);
+                    waiters.inner.buddy_wake(0);
+                    let done = wait_until(
+                        || dropped.load(Ordering::Acquire) == current,
+                        || dropper.is_finished(),
+                    );
+                    if !done {
+                        break;
+                    }
+                    if next.rx.as_mut().unwrap().try_recv() != Ok(0) {
+                        lost += 1;
+                    }
+                }
+            });
+            assert_eq!(
+                lost, 0,
+                "wakes that did not reach the waiter behind the head"
+            );
         }
 
         struct OnWake(Mutex<Option<Box<dyn FnOnce() + Send>>>);
@@ -2806,7 +3109,7 @@ mod tests {
         }
 
         #[test]
-        fn sender_callbacks_observe_repair_and_can_reenter() {
+        fn sender_callbacks_observe_stale_head_and_can_reenter() {
             for revoke in [false, true] {
                 let waiters = NotifyWaiters::new(1);
                 let mut head = Some(register_at(&waiters, 0, 100));
@@ -2817,18 +3120,17 @@ mod tests {
                 let callback_next = Arc::clone(&next);
                 let waker = std::task::Waker::from(Arc::new(OnWake(Mutex::new(Some(Box::new(
                     move || {
-                        if callback_waiters.inner.buddy_orders[0]
-                            .queue
-                            .try_lock()
-                            .is_err()
-                        {
-                            return;
-                        }
                         let slot = &callback_waiters.inner.buddy_orders[0];
+                        let Ok(queue) = slot.queue.try_lock() else {
+                            return;
+                        };
                         let observed = (
                             slot.count.load(Ordering::Acquire),
                             slot.head_timestamp.load(AtomicOrdering::Acquire),
+                            queue.len(),
                         );
+                        // The registration below takes the queue lock.
+                        drop(queue);
                         drop(callback_next.lock().unwrap().take());
                         let replacement = register_at(&callback_waiters, 0, 300);
                         *callback_result.lock().unwrap() = Some((observed, replacement));
@@ -2843,8 +3145,15 @@ mod tests {
                 let (observed, _) = result
                     .as_ref()
                     .expect("callback must run with queue unlocked");
-                assert_eq!(*observed, (1, 200));
+                // The callback runs before any repair, so it sees the
+                // decremented count, the timestamp of the revoked head and
+                // both entries.
+                assert_eq!(*observed, (1, 100, 2));
                 assert_slot(&waiters, 1, 300);
+                assert_eq!(queue_len(&waiters, 0), 1);
+                drop(head);
+                assert_slot(&waiters, 1, 300);
+                assert_eq!(queue_len(&waiters, 0), 1);
             }
         }
 
@@ -2860,10 +3169,11 @@ mod tests {
                 let waker = std::task::Waker::from(Arc::new(OnWake(Mutex::new(Some(Box::new(
                     move || {
                         let slot = &callback_waiters.inner.buddy_orders[0];
-                        let snapshot = slot.queue.try_lock().ok().map(|_queue| {
+                        let snapshot = slot.queue.try_lock().ok().map(|queue| {
                             (
                                 slot.count.load(Ordering::Acquire),
                                 slot.head_timestamp.load(AtomicOrdering::Acquire),
+                                queue.len(),
                             )
                         });
                         entered_tx.send(snapshot).unwrap();
@@ -2890,10 +3200,17 @@ mod tests {
                 release_tx.send(()).unwrap();
                 drop(cancellation.join().unwrap());
 
-                assert_eq!(observed, Some((1, 200)), "repair must precede callbacks");
+                assert_eq!(observed, Some((1, 100, 2)));
+                // The cancellation stores no timestamp, so the state is the
+                // state after the last registration on this thread.
                 assert_slot(&waiters, 1, 400);
+                assert_eq!(queue_len(&waiters, 0), 1);
+                // This cancellation leaves the entry and its timestamp. The zero
+                // count keeps the order out of scoring.
                 drop(replacement);
-                assert_slot(&waiters, 0, NO_WAITERS_TIMESTAMP);
+                assert_slot(&waiters, 0, 400);
+                assert_eq!(queue_len(&waiters, 0), 1);
+                assert!(waiters.inner.score_orders(0).is_empty());
             }
         }
     }
@@ -2902,8 +3219,9 @@ mod tests {
 /// Loom models of the `WaiterEntry` state machine alone. The models examine the
 /// LIVE to WOKEN and LIVE to REVOKED transitions, and that only the winner
 /// takes the sender. They also examine that the holder that releases its
-/// reference last drops the entry. The queue, the oneshot channel and tokio
-/// are out of scope, because loom cannot see into them.
+/// reference last drops the entry. The oneshot channel and tokio are out of
+/// scope, because loom cannot see into them. `loom_queue_tests` has the models
+/// of the queue.
 #[cfg(all(test, loom))]
 mod loom_tests {
     use alloc::vec::Vec;
@@ -3040,7 +3358,7 @@ mod loom_handoff_tests {
 
     use loom::thread;
 
-    use crate::FixedArena;
+    use crate::{BuddyArena, BuddyGeometry, Buffer, FixedArena};
 
     // Loom does not model this flag. Loom runs one thread at a time, so a
     // std atomic is sufficient to report the wake to the main thread.
@@ -3053,44 +3371,246 @@ mod loom_handoff_tests {
         }
     }
 
-    /// The arena has one slot and a buffer holds it. The main thread polls
-    /// `allocate_async()` one time while a second thread drops the buffer.
-    /// After the join, the poll returned the buffer, or the free woke the
-    /// waiter and a second poll returns the buffer. A poll that returned
-    /// `Pending` with no wake while a sync allocation succeeds is a lost wake.
+    fn size() -> NonZeroUsize {
+        NonZeroUsize::new(64).unwrap()
+    }
+
+    /// A buffer holds all the memory of the arena. The main thread polls
+    /// `waiter` one time while a second thread drops the buffer. After the
+    /// join, the poll returned the buffer, or the free woke the waiter and a
+    /// second poll returns the buffer. A poll that returned `Pending` with no
+    /// wake while a sync allocation succeeds is a lost wake.
+    fn handoff(
+        held: Buffer,
+        waiter: impl Future<Output = Buffer>,
+        try_allocate: impl Fn() -> Option<Buffer>,
+    ) {
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = pin!(waiter);
+
+        let freer = thread::spawn(move || drop(held));
+        let first = waiter.as_mut().poll(&mut cx);
+        freer.join().unwrap();
+
+        if first.is_ready() {
+            return;
+        }
+        if flag.0.load(StdOrdering::SeqCst) {
+            assert!(
+                waiter.as_mut().poll(&mut cx).is_ready(),
+                "the free woke the waiter, but the second poll returned Pending"
+            );
+        } else {
+            assert!(
+                try_allocate().is_none(),
+                "lost wake: the poll returned Pending, the free did not wake the waiter, and the memory is free"
+            );
+        }
+    }
+
     #[test]
     fn loom_handoff_fixed_free_wakes_concurrent_waiter() {
         loom::model(|| {
-            let one = NonZeroUsize::new(1).unwrap();
-            let size = NonZeroUsize::new(64).unwrap();
-            let arena = FixedArena::with_slot_capacity(one, size)
+            let arena = FixedArena::with_slot_capacity(NonZeroUsize::new(1).unwrap(), size())
                 .build_async()
                 .unwrap();
             let held = arena.allocate().unwrap();
+            handoff(held, arena.allocate_async(), || arena.allocate().ok());
+        });
+    }
 
-            let flag = Arc::new(Flag::default());
-            let waker = Waker::from(Arc::clone(&flag));
-            let mut cx = Context::from_waker(&waker);
-            let mut waiter = pin!(arena.allocate_async());
+    #[test]
+    fn loom_handoff_buddy_free_wakes_concurrent_waiter() {
+        loom::model(|| {
+            let arena = BuddyArena::builder(BuddyGeometry::exact(size(), size()).unwrap())
+                .build_async()
+                .unwrap();
+            let held = arena.allocate(size()).unwrap();
+            handoff(
+                held,
+                async { arena.allocate_async(size()).await.unwrap() },
+                || arena.allocate(size()).ok(),
+            );
+        });
+    }
+}
 
-            let freer = thread::spawn(move || drop(held));
-            let first = waiter.as_mut().poll(&mut cx);
-            freer.join().unwrap();
+/// Loom models of one buddy order queue on the production types: the queue
+/// lock, the entry states, the waiter count and the head timestamp. Loom does
+/// not see into the oneshot channel, so a send or a receive is one step. A
+/// cancellation takes no lock. The models examine that it cannot hide a live
+/// waiter from the next wake, that a wake that races a cancellation reaches a
+/// live waiter, and that the count agrees with the queue when all threads are
+/// done.
+#[cfg(all(test, loom))]
+mod loom_queue_tests {
+    use core::pin::Pin;
 
-            if first.is_ready() {
-                return;
+    use loom::thread;
+
+    use super::{BuddyRegistration, LIVE, NO_WAITERS_TIMESTAMP, NotifyWaiters, WaitRegistration};
+    use crate::sync::atomic::Ordering;
+
+    fn register(waiters: &NotifyWaiters) -> BuddyRegistration {
+        let mut registration = waiters.buddy_register(0);
+        Pin::new(&mut registration).prepare();
+        registration
+    }
+
+    fn received(registration: &mut BuddyRegistration) -> bool {
+        registration.rx.as_mut().unwrap().try_recv().is_ok()
+    }
+
+    fn slot_state(waiters: &NotifyWaiters) -> (usize, u64) {
+        let slot = &waiters.inner.buddy_orders[0];
+        (
+            slot.count.load(Ordering::Acquire),
+            slot.head_timestamp.load(Ordering::Acquire),
+        )
+    }
+
+    /// Asserts that the count equals the number of live entries in the queue,
+    /// and that scoring sees the order if and only if a live entry is there.
+    /// Returns the number of live entries.
+    fn assert_consistent(waiters: &NotifyWaiters) -> usize {
+        let live = waiters.inner.buddy_orders[0]
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.state.load(Ordering::Acquire) == LIVE)
+            .count();
+        let (count, timestamp) = slot_state(waiters);
+        assert_eq!(count, live, "count must equal the live entries");
+        if live > 0 {
+            assert_ne!(timestamp, NO_WAITERS_TIMESTAMP, "live waiter is hidden");
+            assert_eq!(waiters.inner.score_orders(0), [0]);
+        } else {
+            assert!(waiters.inner.score_orders(0).is_empty());
+        }
+        live
+    }
+
+    /// Asserts that the order has no waiter and no entry left.
+    fn assert_empty(waiters: &NotifyWaiters) {
+        assert_eq!(slot_state(waiters), (0, NO_WAITERS_TIMESTAMP));
+        assert!(
+            waiters.inner.buddy_orders[0]
+                .queue
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A cancellation of the head races a new registration. The new waiter
+    /// must be visible to scoring afterward, and the next wake must reach it.
+    #[test]
+    fn loom_queue_cancel_vs_register() {
+        loom::model(|| {
+            let waiters = NotifyWaiters::new(1);
+            let head = register(&waiters);
+            let cancel = thread::spawn(move || drop(head));
+            let register_next = {
+                let waiters = waiters.clone();
+                thread::spawn(move || register(&waiters))
+            };
+            cancel.join().unwrap();
+            let mut next = register_next.join().unwrap();
+
+            assert_eq!(assert_consistent(&waiters), 1);
+            waiters.inner.buddy_wake(0);
+            assert!(received(&mut next));
+            assert_empty(&waiters);
+        });
+    }
+
+    /// A cancellation of the head races a wake. In each order of events the
+    /// wake must reach the waiter behind the head: directly, after a failed
+    /// send to the cancelled head, or through the drop of the head, which
+    /// forwards a wake that it got and did not use.
+    #[test]
+    fn loom_queue_cancel_vs_wake() {
+        loom::model(|| {
+            let waiters = NotifyWaiters::new(1);
+            let head = register(&waiters);
+            let mut next = register(&waiters);
+            let cancel = thread::spawn(move || drop(head));
+            let wake = {
+                let waiters = waiters.clone();
+                thread::spawn(move || waiters.inner.buddy_wake(0))
+            };
+            cancel.join().unwrap();
+            wake.join().unwrap();
+
+            assert!(received(&mut next), "wake did not reach the live waiter");
+            assert_eq!(assert_consistent(&waiters), 0);
+            assert_empty(&waiters);
+        });
+    }
+
+    /// A revoke of the head, the drop of a second waiter and a new
+    /// registration race. One live waiter remains. It must be visible, and
+    /// the next wake must reach it past the revoked entries.
+    #[test]
+    fn loom_queue_two_cancels_vs_register() {
+        loom::model(|| {
+            let waiters = NotifyWaiters::new(1);
+            let mut first = register(&waiters);
+            let second = register(&waiters);
+            let revoke = thread::spawn(move || {
+                Pin::new(&mut first).revoke();
+                first
+            });
+            let cancel = thread::spawn(move || drop(second));
+            let register_last = {
+                let waiters = waiters.clone();
+                thread::spawn(move || register(&waiters))
+            };
+            let first = revoke.join().unwrap();
+            cancel.join().unwrap();
+            let mut last = register_last.join().unwrap();
+
+            assert_eq!(assert_consistent(&waiters), 1);
+            drop(first);
+            assert_eq!(assert_consistent(&waiters), 1);
+            waiters.inner.buddy_wake(0);
+            assert!(received(&mut last));
+            assert_empty(&waiters);
+        });
+    }
+
+    /// A cancellation of the head, a new registration and a wake race. The
+    /// wake can go to the new waiter or find no waiter. If the new waiter did
+    /// not get it, that waiter must be visible, and one more wake must reach
+    /// it.
+    #[test]
+    fn loom_queue_cancel_register_wake() {
+        loom::model(|| {
+            let waiters = NotifyWaiters::new(1);
+            let head = register(&waiters);
+            let cancel = thread::spawn(move || drop(head));
+            let register_next = {
+                let waiters = waiters.clone();
+                thread::spawn(move || register(&waiters))
+            };
+            let wake = {
+                let waiters = waiters.clone();
+                thread::spawn(move || waiters.inner.buddy_wake(0))
+            };
+            cancel.join().unwrap();
+            let mut next = register_next.join().unwrap();
+            wake.join().unwrap();
+
+            if !received(&mut next) {
+                assert_eq!(assert_consistent(&waiters), 1);
+                waiters.inner.buddy_wake(0);
+                assert!(received(&mut next), "second wake did not reach the waiter");
             }
-            if flag.0.load(StdOrdering::SeqCst) {
-                assert!(
-                    waiter.as_mut().poll(&mut cx).is_ready(),
-                    "the free woke the waiter, but the second poll returned Pending"
-                );
-            } else {
-                assert!(
-                    arena.allocate().is_err(),
-                    "lost wake: the poll returned Pending, the free did not wake the waiter, and the slot is free"
-                );
-            }
+            assert_eq!(assert_consistent(&waiters), 0);
+            assert_empty(&waiters);
         });
     }
 }
