@@ -676,10 +676,23 @@ impl Drop for BuddyRegistration {
         // already fans out across candidate orders at free time), and
         // re-broadcasting from re-registering waiters turns one free into a
         // perpetual wake storm under saturation.
-        if let Some(freed) = self.rx.take().and_then(|mut rx| rx.try_recv().ok()) {
+        if let Some(freed) = self.rx.take().and_then(|mut rx| take_unused_wake(&mut rx)) {
             self.waiters.buddy_wake(freed);
         }
     }
+}
+
+/// Takes a wake that a registration got and did not use.
+///
+/// `close()` comes before `try_recv()`. Without it, a send can complete after
+/// `try_recv()` finds no value and before the receiver drops. That send
+/// succeeds, the receiver drop discards the value, and no code forwards the
+/// wake. After `close()`, a send that is not complete fails, and the wake loop
+/// continues with the next entry. A value that is already in the channel stays
+/// readable.
+fn take_unused_wake(rx: &mut oneshot::Receiver<usize>) -> Option<usize> {
+    rx.close();
+    rx.try_recv().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2793,6 +2806,127 @@ mod tests {
         #[test]
         fn drop_head_clears_tombstone_chain() {
             tombstone_chain(false);
+        }
+
+        /// The recovery must close the channel before it reads. If it only
+        /// reads, a send can complete after the read, and the receiver drop
+        /// then discards the value.
+        #[test]
+        fn unused_wake_recovery_closes_the_channel_before_the_read() {
+            let (tx, mut rx) = oneshot::channel();
+            assert_eq!(take_unused_wake(&mut rx), None);
+            assert_eq!(tx.send(7), Err(7), "a send after the recovery must fail");
+        }
+
+        #[test]
+        fn unused_wake_recovery_returns_a_delivered_wake() {
+            let (tx, mut rx) = oneshot::channel();
+            tx.send(7).unwrap();
+            assert_eq!(take_unused_wake(&mut rx), Some(7));
+        }
+
+        /// One thread runs a wake while another thread drops the head of the
+        /// queue. In each order of events, the waiter behind the head must get
+        /// the wake. The spin delays move the drop across the wake, because
+        /// the window between the claim of the head and the send is a few
+        /// instructions wide. The run ends after `ROUNDS` rounds or after
+        /// `BUDGET`, so a machine with few free cores does fewer rounds. Miri
+        /// has its own scheduler, and a small number of rounds is sufficient
+        /// for its data race checks.
+        #[test]
+        fn drop_that_races_a_wake_does_not_lose_the_wake() {
+            const ROUNDS: usize = if cfg!(miri) { 200 } else { 100_000 };
+            const BUDGET: Duration = Duration::from_secs(2);
+            const DROP_DELAYS: usize = 128;
+            const WAKE_DELAYS: usize = 4;
+            const WAKE_DELAY_STEP: usize = 32;
+            const SPINS_BEFORE_YIELD: usize = 10_000;
+
+            fn spin(count: usize) {
+                for _ in 0..count {
+                    core::hint::spin_loop();
+                }
+            }
+
+            // Returns false if `stop` becomes true before `ready`. A thread
+            // that panics makes `stop` true for the other thread, so no wait
+            // continues without end.
+            fn wait_until(ready: impl Fn() -> bool, stop: impl Fn() -> bool) -> bool {
+                let mut spins = 0;
+                loop {
+                    if ready() {
+                        return true;
+                    }
+                    if stop() {
+                        return false;
+                    }
+                    if spins < SPINS_BEFORE_YIELD {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            struct StopOnDrop<'a>(&'a AtomicUsize);
+
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(1, Ordering::Release);
+                }
+            }
+
+            let handoff: Mutex<Option<BuddyRegistration>> = Mutex::new(None);
+            let round = AtomicUsize::new(0);
+            let dropped = AtomicUsize::new(0);
+            let stop = AtomicUsize::new(0);
+            let started = std::time::Instant::now();
+            let mut lost = 0;
+            std::thread::scope(|scope| {
+                let dropper = scope.spawn(|| {
+                    for current in 1.. {
+                        let published = wait_until(
+                            || round.load(Ordering::Acquire) == current,
+                            || stop.load(Ordering::Acquire) != 0,
+                        );
+                        if !published {
+                            return;
+                        }
+                        let head = handoff.lock().unwrap().take();
+                        spin(current % DROP_DELAYS);
+                        drop(head);
+                        dropped.store(current, Ordering::Release);
+                    }
+                });
+                let _stop = StopOnDrop(&stop);
+                for current in 1..=ROUNDS {
+                    if !cfg!(miri) && started.elapsed() > BUDGET {
+                        break;
+                    }
+                    let waiters = NotifyWaiters::new(1);
+                    let head = register_at(&waiters, 0, 100);
+                    let mut next = register_at(&waiters, 0, 200);
+                    *handoff.lock().unwrap() = Some(head);
+                    round.store(current, Ordering::Release);
+                    spin(current / DROP_DELAYS % WAKE_DELAYS * WAKE_DELAY_STEP);
+                    waiters.inner.buddy_wake(0);
+                    let done = wait_until(
+                        || dropped.load(Ordering::Acquire) == current,
+                        || dropper.is_finished(),
+                    );
+                    if !done {
+                        break;
+                    }
+                    if next.rx.as_mut().unwrap().try_recv() != Ok(0) {
+                        lost += 1;
+                    }
+                }
+            });
+            assert_eq!(
+                lost, 0,
+                "wakes that did not reach the waiter behind the head"
+            );
         }
 
         struct OnWake(Mutex<Option<Box<dyn FnOnce() + Send>>>);
