@@ -393,6 +393,11 @@ impl NotifyWaitersInner {
     }
 
     fn buddy_wake(&self, freed_order: usize) {
+        // See `wake` of the fixed arena: loom needs this fence to see the
+        // order that the SeqCst loads in `score_orders` have against the
+        // fence in the wait loop.
+        #[cfg(loom)]
+        fence(Ordering::SeqCst);
         let candidates = self.score_orders(freed_order);
         let mut delivered: usize = 0;
 
@@ -3353,7 +3358,7 @@ mod loom_handoff_tests {
 
     use loom::thread;
 
-    use crate::FixedArena;
+    use crate::{BuddyArena, BuddyGeometry, Buffer, FixedArena};
 
     // Loom does not model this flag. Loom runs one thread at a time, so a
     // std atomic is sufficient to report the wake to the main thread.
@@ -3366,44 +3371,68 @@ mod loom_handoff_tests {
         }
     }
 
-    /// The arena has one slot and a buffer holds it. The main thread polls
-    /// `allocate_async()` one time while a second thread drops the buffer.
-    /// After the join, the poll returned the buffer, or the free woke the
-    /// waiter and a second poll returns the buffer. A poll that returned
-    /// `Pending` with no wake while a sync allocation succeeds is a lost wake.
+    fn size() -> NonZeroUsize {
+        NonZeroUsize::new(64).unwrap()
+    }
+
+    /// A buffer holds all the memory of the arena. The main thread polls
+    /// `waiter` one time while a second thread drops the buffer. After the
+    /// join, the poll returned the buffer, or the free woke the waiter and a
+    /// second poll returns the buffer. A poll that returned `Pending` with no
+    /// wake while a sync allocation succeeds is a lost wake.
+    fn handoff(
+        held: Buffer,
+        waiter: impl Future<Output = Buffer>,
+        try_allocate: impl Fn() -> Option<Buffer>,
+    ) {
+        let flag = Arc::new(Flag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = pin!(waiter);
+
+        let freer = thread::spawn(move || drop(held));
+        let first = waiter.as_mut().poll(&mut cx);
+        freer.join().unwrap();
+
+        if first.is_ready() {
+            return;
+        }
+        if flag.0.load(StdOrdering::SeqCst) {
+            assert!(
+                waiter.as_mut().poll(&mut cx).is_ready(),
+                "the free woke the waiter, but the second poll returned Pending"
+            );
+        } else {
+            assert!(
+                try_allocate().is_none(),
+                "lost wake: the poll returned Pending, the free did not wake the waiter, and the memory is free"
+            );
+        }
+    }
+
     #[test]
     fn loom_handoff_fixed_free_wakes_concurrent_waiter() {
         loom::model(|| {
-            let one = NonZeroUsize::new(1).unwrap();
-            let size = NonZeroUsize::new(64).unwrap();
-            let arena = FixedArena::with_slot_capacity(one, size)
+            let arena = FixedArena::with_slot_capacity(NonZeroUsize::new(1).unwrap(), size())
                 .build_async()
                 .unwrap();
             let held = arena.allocate().unwrap();
+            handoff(held, arena.allocate_async(), || arena.allocate().ok());
+        });
+    }
 
-            let flag = Arc::new(Flag::default());
-            let waker = Waker::from(Arc::clone(&flag));
-            let mut cx = Context::from_waker(&waker);
-            let mut waiter = pin!(arena.allocate_async());
-
-            let freer = thread::spawn(move || drop(held));
-            let first = waiter.as_mut().poll(&mut cx);
-            freer.join().unwrap();
-
-            if first.is_ready() {
-                return;
-            }
-            if flag.0.load(StdOrdering::SeqCst) {
-                assert!(
-                    waiter.as_mut().poll(&mut cx).is_ready(),
-                    "the free woke the waiter, but the second poll returned Pending"
-                );
-            } else {
-                assert!(
-                    arena.allocate().is_err(),
-                    "lost wake: the poll returned Pending, the free did not wake the waiter, and the slot is free"
-                );
-            }
+    #[test]
+    fn loom_handoff_buddy_free_wakes_concurrent_waiter() {
+        loom::model(|| {
+            let arena = BuddyArena::builder(BuddyGeometry::exact(size(), size()).unwrap())
+                .build_async()
+                .unwrap();
+            let held = arena.allocate(size()).unwrap();
+            handoff(
+                held,
+                async { arena.allocate_async(size()).await.unwrap() },
+                || arena.allocate(size()).ok(),
+            );
         });
     }
 }
