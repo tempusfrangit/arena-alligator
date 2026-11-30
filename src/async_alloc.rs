@@ -222,7 +222,8 @@ const NO_WAITERS_TIMESTAMP: u64 = u64::MAX;
 /// Maximum wakes one wake call delivers across candidate orders.
 const MAX_DELIVERIES_PER_WAKE: usize = 8;
 
-/// Maximum consecutive wins by one order before it's banned.
+/// Number of consecutive deliveries to one order after which that order goes
+/// last in the candidate list.
 const MAX_CONSECUTIVE: u32 = 10;
 
 /// Nanosecond bonus per order level for scoring (higher order = looks older).
@@ -260,8 +261,9 @@ struct FixedOrderSlot {
 ///
 /// Fixed arenas use a single `Notify`-based FIFO (order 0 only).
 /// Buddy arenas use per-order mutex queues with CAS-arbitrated oneshot
-/// delivery and age-based scoring (with order and queue-depth bonuses plus
-/// an anti-monopoly streak ban) to prevent starvation.
+/// delivery and age-based scoring (with order and queue-depth bonuses). An
+/// order with a streak of deliveries goes last, so that it does not always
+/// get its delivery before the other orders.
 #[derive(Clone)]
 pub struct NotifyWaiters {
     inner: Arc<NotifyWaitersInner>,
@@ -314,9 +316,6 @@ impl NotifyWaitersInner {
         let last_winner = (streak >> 32) as usize;
         let streak_count = streak as u32;
 
-        // Collect all eligible orders first, then apply ban as post-filter.
-        // Building candidates before ban check avoids order-dependent evaluation
-        // where early-scanned orders see an empty candidate list.
         let mut candidates: Vec<(usize, u64)> = Vec::new();
 
         for order in 0..=max {
@@ -345,17 +344,13 @@ impl NotifyWaitersInner {
             candidates.push((order, effective_age));
         }
 
-        // Streak ban: remove the streak winner if it has exceeded MAX_CONSECUTIVE
-        // and there is at least one other candidate to serve instead.
-        if streak_count >= MAX_CONSECUTIVE
-            && candidates.len() > 1
-            && candidates.iter().any(|(o, _)| *o == last_winner)
-        {
-            candidates.retain(|(o, _)| *o != last_winner);
-        }
+        // The order with the streak goes last and keeps its delivery. Without
+        // a delivery, its waiter stays parked while the block is free when
+        // the waiters of the other orders do not take the block.
+        let last = (streak_count >= MAX_CONSECUTIVE).then_some(last_winner);
 
         // Sort by effective_age ascending (lowest = oldest = highest priority)
-        candidates.sort_by_key(|&(_, age)| age);
+        candidates.sort_by_key(|&(order, age)| (last == Some(order), age));
         candidates.into_iter().map(|(order, _)| order).collect()
     }
 
@@ -2201,6 +2196,63 @@ mod tests {
         assert_eq!(waiters.inner.streak_state.load(AtomicOrdering::Relaxed), 3);
         drop(failed);
         assert_eq!(slot.count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(not(loom))]
+    fn streak(order: u64, count: u32) -> u64 {
+        (order << 32) | u64::from(count)
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn score_orders_puts_order_with_streak_last() {
+        let waiters = NotifyWaiters::new(3);
+        let mut registrations = Vec::new();
+        for order in 0..3 {
+            let mut registration = waiters.buddy_register(order);
+            Pin::new(&mut registration).prepare();
+            // These timestamps make the scores go up with the order.
+            waiters.inner.buddy_orders[order]
+                .head_timestamp
+                .store((order as u64 + 1) * 1_000_000, AtomicOrdering::Release);
+            registrations.push(registration);
+        }
+        let set = |state| {
+            waiters
+                .inner
+                .streak_state
+                .store(state, AtomicOrdering::Relaxed)
+        };
+
+        set(streak(0, MAX_CONSECUTIVE - 1));
+        assert_eq!(waiters.inner.score_orders(2), [0, 1, 2]);
+        set(streak(0, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(2), [1, 2, 0]);
+        set(streak(1, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(2), [0, 2, 1]);
+        set(streak(2, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(1), [0, 1]);
+    }
+
+    /// The delivery to the other candidate order fails, and that order has
+    /// no other waiter. The order with the streak must get the wake.
+    #[cfg(not(loom))]
+    #[test]
+    fn buddy_wake_reaches_order_with_streak_after_failed_send() {
+        let waiters = NotifyWaiters::new(2);
+        let mut with_streak = waiters.buddy_register(0);
+        Pin::new(&mut with_streak).prepare();
+        waiters
+            .inner
+            .streak_state
+            .store(streak(0, MAX_CONSECUTIVE), AtomicOrdering::Relaxed);
+        let mut failed = waiters.buddy_register(1);
+        Pin::new(&mut failed).prepare();
+        drop(failed.rx.take());
+
+        waiters.inner.buddy_wake(1);
+
+        assert_eq!(with_streak.rx.as_mut().unwrap().try_recv(), Ok(1));
     }
 
     // -- Wake propagation regression tests --
