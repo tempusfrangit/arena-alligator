@@ -747,20 +747,32 @@ impl BuddyArenaInner {
             }
         }
 
-        while order < self.max_order {
-            let buddy_idx = block_idx ^ 1;
-            if !self.free_bitmaps[order].try_claim_exact(buddy_idx) {
+        loop {
+            if order == self.max_order {
+                self.nonempty_orders
+                    .fetch_or(1usize << order, Ordering::Release);
+                self.free_bitmaps[order].free(block_idx);
                 break;
+            }
+            let bitmap = &self.free_bitmaps[order];
+            if !bitmap.try_claim_exact(block_idx ^ 1) {
+                self.nonempty_orders
+                    .fetch_or(1usize << order, Ordering::Release);
+                bitmap.free(block_idx);
+                // A free of the buddy can publish its block between the claim
+                // attempt above and this publish. Then the two blocks are
+                // free and not merged. The thread that publishes last finds
+                // the two bits set here. One thread takes the pair back and
+                // continues the merge.
+                if !bitmap.try_claim_pair(block_idx) {
+                    break;
+                }
             }
             self.maybe_clear_summary(order);
             block_idx /= 2;
             order += 1;
             self.metrics.record_coalesce();
         }
-
-        self.nonempty_orders
-            .fetch_or(1usize << order, Ordering::Release);
-        self.free_bitmaps[order].free(block_idx);
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &self.wake_handle {
             wake_handle.wake(order);
@@ -1118,5 +1130,171 @@ mod tests {
         let buf = arena.allocate(NonZeroUsize::new(4096).unwrap()).unwrap();
         let block = unsafe { core::slice::from_raw_parts(buf.ptr.add(buf.offset), 4096) };
         assert!(block.iter().all(|&b| b == 0), "block should be zeroed");
+    }
+}
+
+/// Models of the buddy merge in `release_block`. The models run the
+/// production free path on a real arena.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use alloc::vec;
+
+    use loom::thread;
+
+    use super::*;
+    use crate::arena::PageSize;
+    use crate::geometry::BuddyGeometry;
+
+    const MIN_BLOCK: usize = 16;
+
+    /// A block as its order and its index in that order.
+    type Block = (usize, usize);
+
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    fn arena(max_order: usize) -> BuddyArena {
+        let geometry = BuddyGeometry::exact(nz(MIN_BLOCK << max_order), nz(MIN_BLOCK)).unwrap();
+        BuddyArena::builder(geometry)
+            .page_size(PageSize::Unknown)
+            .build()
+            .unwrap()
+    }
+
+    /// Takes a block of order `target` with the bitmap and summary steps of
+    /// `BuddyArena::allocate`, without a buffer.
+    fn take(arena: &BuddyArena, target: usize) -> Option<Block> {
+        let (order, block_idx) = arena
+            .try_allocate_from_summary(target)
+            .or_else(|| arena.try_allocate_from_full_scan(target))?;
+        Some(arena.split_down(order, block_idx, target))
+    }
+
+    fn release(arena: &BuddyArena, block: Block) {
+        arena.inner.release_block(block.0, block.1);
+    }
+
+    fn spawn_release(arena: &BuddyArena, block: Block) -> thread::JoinHandle<()> {
+        let arena = arena.clone();
+        thread::spawn(move || release(&arena, block))
+    }
+
+    /// Asserts that the arena is one free block again. Each minimum block must
+    /// be in exactly one free block, no two buddies may both be free, and an
+    /// allocation of the whole arena must succeed. Call it only when no
+    /// thread is in `release_block`.
+    fn assert_whole_arena_allocates(arena: &BuddyArena) {
+        let max_order = arena.max_order();
+        let units = 1usize << max_order;
+        let mut owners = vec![0u8; units];
+        for order in 0..=max_order {
+            for block_idx in 0..(units >> order) {
+                if arena.is_block_free(order, block_idx) {
+                    for owner in &mut owners[(block_idx << order)..((block_idx + 1) << order)] {
+                        *owner += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            owners.iter().all(|&count| count == 1),
+            "free blocks that cover each minimum block: {owners:?}"
+        );
+        for order in 0..max_order {
+            for left in (0..(units >> order)).step_by(2) {
+                assert!(
+                    !(arena.is_block_free(order, left) && arena.is_block_free(order, left + 1)),
+                    "order {order}: buddies {left} and {} are free and not merged",
+                    left + 1
+                );
+            }
+        }
+        assert!(
+            arena.allocate(nz(MIN_BLOCK << max_order)).is_ok(),
+            "no block is in use, but an allocation of the whole arena fails"
+        );
+    }
+
+    /// Two threads drop the two buffers of a 2-block arena at the same time.
+    /// After that the two blocks are merged, and an allocation of the whole
+    /// arena succeeds.
+    #[test]
+    fn loom_merge_two_buffers_dropped_together() {
+        loom::model(|| {
+            let arena = arena(1);
+            let x = arena.allocate(nz(MIN_BLOCK)).unwrap();
+            let y = arena.allocate(nz(MIN_BLOCK)).unwrap();
+            let t1 = thread::spawn(move || drop(x));
+            let t2 = thread::spawn(move || drop(y));
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_whole_arena_allocates(&arena);
+        });
+    }
+
+    /// One thread frees a block. A second thread allocates a minimum block,
+    /// which can be the buddy or a part of the merged block, and frees it
+    /// again. After the two threads, the arena is one free block.
+    #[test]
+    fn loom_merge_free_vs_alloc_then_free_of_buddy() {
+        loom::model(|| {
+            let arena = arena(1);
+            let x = take(&arena, 0).unwrap();
+            let t1 = spawn_release(&arena, x);
+            let t2 = {
+                let arena = arena.clone();
+                thread::spawn(move || {
+                    if let Some(block) = take(&arena, 0) {
+                        release(&arena, block);
+                    }
+                })
+            };
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_whole_arena_allocates(&arena);
+        });
+    }
+
+    /// One thread frees an order 0 block. Its merge at order 0 makes an order
+    /// 1 block, which meets a free of its order 1 buddy by a second thread.
+    /// After the two threads, the arena is one free block.
+    #[test]
+    fn loom_merge_two_level_merge_vs_free_of_upper_buddy() {
+        loom::model(|| {
+            let arena = arena(2);
+            let low = take(&arena, 0).unwrap();
+            let high = take(&arena, 1).unwrap();
+            assert_eq!((low, high), ((0, 0), (1, 1)));
+            assert!(arena.is_block_free(0, 1));
+            let t1 = spawn_release(&arena, low);
+            let t2 = spawn_release(&arena, high);
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_whole_arena_allocates(&arena);
+        });
+    }
+
+    /// Three threads free two order 0 buddies and the order 1 buddy of their
+    /// parent. After the three threads, the arena is one free block. The
+    /// search uses a preemption bound of 3 to keep the run short.
+    #[test]
+    fn loom_merge_three_frees_across_two_levels() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let arena = arena(2);
+            let left = take(&arena, 0).unwrap();
+            let right = take(&arena, 0).unwrap();
+            let high = take(&arena, 1).unwrap();
+            assert_eq!((left, right, high), ((0, 0), (0, 1), (1, 1)));
+            let t1 = spawn_release(&arena, left);
+            let t2 = spawn_release(&arena, right);
+            let t3 = spawn_release(&arena, high);
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+            assert_whole_arena_allocates(&arena);
+        });
     }
 }

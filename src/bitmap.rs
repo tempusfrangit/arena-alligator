@@ -124,6 +124,39 @@ impl AtomicBitmap {
         prev & mask != 0
     }
 
+    /// Claim `slot` and its buddy slot (`slot ^ 1`) in one atomic step.
+    ///
+    /// Returns `true` if the two slots were free and are now allocated.
+    /// Returns `false`, with no change, if one of them was not free.
+    ///
+    /// The loop runs again only when the compare-exchange fails. A failure
+    /// that is not spurious shows that a different thread changed the word,
+    /// so some thread always makes progress.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `slot` or its buddy is out of bounds.
+    pub(crate) fn try_claim_pair(&self, slot: usize) -> bool {
+        debug_assert!(slot < self.slot_count, "slot index out of bounds");
+        debug_assert!((slot ^ 1) < self.slot_count, "buddy index out of bounds");
+        let word = &self.words[slot / BITS_PER_WORD].0;
+        let pair = ((1 as Word) << (slot % BITS_PER_WORD) as u32)
+            | ((1 as Word) << ((slot ^ 1) % BITS_PER_WORD) as u32);
+        let mut current = word.load(Ordering::Acquire);
+        while current & pair == pair {
+            match word.compare_exchange_weak(
+                current,
+                current & !pair,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+        false
+    }
+
     pub(crate) fn any_free(&self) -> bool {
         let actual_words = self.slot_count.div_ceil(BITS_PER_WORD);
         for word_idx in 0..actual_words {
@@ -555,6 +588,52 @@ mod tests {
         let bm = AtomicBitmap::new_empty(64);
         assert!(bm.all_set_in_range(5, 5));
     }
+
+    /// Even and odd slots of a pair, in the first word and in the second word.
+    const PAIR_TEST_SLOTS: [usize; 4] = [4, 5, BITS_PER_WORD + 6, BITS_PER_WORD + 7];
+
+    fn free_slots(bm: &AtomicBitmap) -> Vec<usize> {
+        (0..bm.slot_count).filter(|&s| bm.is_free(s)).collect()
+    }
+
+    /// `try_claim_pair` takes the two slots of a free pair. It does not change
+    /// the other bits of the word, free or allocated.
+    #[test]
+    fn try_claim_pair_takes_free_pair() {
+        for slot in PAIR_TEST_SLOTS {
+            let bm = AtomicBitmap::new(2 * BITS_PER_WORD);
+            assert!(bm.try_claim_exact(slot ^ 2));
+            assert!(bm.try_claim_pair(slot), "slot {slot}");
+            let expected: Vec<usize> = (0..2 * BITS_PER_WORD)
+                .filter(|&s| s != slot && s != slot ^ 1 && s != slot ^ 2)
+                .collect();
+            assert_eq!(free_slots(&bm), expected, "slot {slot}");
+        }
+    }
+
+    /// `try_claim_pair` returns `false` and changes no bit when one slot of the
+    /// pair or both slots are allocated.
+    #[test]
+    fn try_claim_pair_fails_without_change_when_pair_is_not_free() {
+        for slot in PAIR_TEST_SLOTS {
+            for allocated in [vec![slot], vec![slot ^ 1], vec![slot, slot ^ 1]] {
+                let bm = AtomicBitmap::new(2 * BITS_PER_WORD);
+                for &s in &allocated {
+                    assert!(bm.try_claim_exact(s));
+                }
+                let before = free_slots(&bm);
+                assert!(
+                    !bm.try_claim_pair(slot),
+                    "slot {slot}, allocated {allocated:?}"
+                );
+                assert_eq!(
+                    free_slots(&bm),
+                    before,
+                    "slot {slot}, allocated {allocated:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -793,6 +872,92 @@ mod loom_tests {
             t2.join().unwrap();
 
             assert!(bitmap.all_set_in_range(0, 2));
+        });
+    }
+
+    /// Two threads free the two slots of a pair at the same time. Each thread
+    /// then tries to take the pair back. Exactly one thread takes the pair,
+    /// and no slot stays free.
+    #[test]
+    fn loom_two_frees_take_pair_once() {
+        loom::model(|| {
+            let bitmap = Arc::new(AtomicBitmap::new_empty(2));
+            let handles: Vec<_> = (0..2)
+                .map(|slot| {
+                    let bm = Arc::clone(&bitmap);
+                    thread::spawn(move || {
+                        bm.free(slot);
+                        bm.try_claim_pair(slot)
+                    })
+                })
+                .collect();
+            let takers = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&took| took)
+                .count();
+            assert_eq!(takers, 1, "pair taken {takers} times");
+            assert_eq!(bitmap.free_count(), 0);
+        });
+    }
+
+    /// One level of the buddy free path: claim the buddy, and if that fails,
+    /// publish the own slot and take the pair back if the two slots are free.
+    /// Returns `true` if the caller continues the merge at the next order.
+    fn release_one_level(bm: &AtomicBitmap, slot: usize) -> bool {
+        if bm.try_claim_exact(slot ^ 1) {
+            return true;
+        }
+        bm.free(slot);
+        bm.try_claim_pair(slot)
+    }
+
+    /// Two threads run one level of the buddy free path for the two slots of a
+    /// pair. Exactly one thread continues the merge, and no slot stays free.
+    #[test]
+    fn loom_release_level_two_frees_merge_once() {
+        loom::model(|| {
+            let bitmap = Arc::new(AtomicBitmap::new_empty(2));
+            let handles: Vec<_> = (0..2)
+                .map(|slot| {
+                    let bm = Arc::clone(&bitmap);
+                    thread::spawn(move || release_one_level(&bm, slot))
+                })
+                .collect();
+            let merges = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&merged| merged)
+                .count();
+            assert_eq!(merges, 1, "{merges} threads continue the merge");
+            assert_eq!(bitmap.free_count(), 0);
+        });
+    }
+
+    /// A pair claim races an allocation on a 2-slot bitmap with both slots
+    /// free. Either the pair claim takes the two slots and the allocation gets
+    /// none, or the allocation takes one slot and the pair claim fails with the
+    /// other slot still free.
+    #[test]
+    fn loom_try_claim_pair_vs_try_alloc() {
+        loom::model(|| {
+            let bitmap = Arc::new(AtomicBitmap::new(2));
+            let a = Arc::clone(&bitmap);
+            let b = Arc::clone(&bitmap);
+
+            let t1 = thread::spawn(move || a.try_claim_pair(0));
+            let t2 = thread::spawn(move || b.try_alloc());
+
+            let paired = t1.join().unwrap();
+            let allocated = t2.join().unwrap();
+            match (paired, allocated) {
+                (true, None) => assert_eq!(bitmap.free_count(), 0),
+                (false, Some(slot)) => {
+                    assert_eq!(bitmap.free_count(), 1);
+                    assert!(bitmap.is_free(slot ^ 1));
+                }
+                other => panic!("pair claim and allocation gave {other:?}"),
+            }
         });
     }
 }
