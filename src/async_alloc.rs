@@ -15,7 +15,7 @@ use tokio::sync::futures::OwnedNotified;
 use tokio::sync::oneshot;
 
 use crate::buffer::Buffer;
-use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
 use crate::sync::cell::UnsafeCell;
 use crate::{BuddyArena, FixedArena};
 
@@ -34,6 +34,15 @@ pub trait Waiter: Send + Sync + 'static {
     fn register(&self) -> Self::Registration;
 
     /// Wake one waiter after a slot becomes available.
+    ///
+    /// This method must see each registration that
+    /// [`prepare()`](WaitRegistration::prepare) armed before the slot became
+    /// available. To decide that there is no waiter, read the state that
+    /// `prepare()` writes with
+    /// [`Ordering::SeqCst`](core::sync::atomic::Ordering::SeqCst), or read it
+    /// while you hold a lock that `prepare()` holds for its write. A read with
+    /// a weaker ordering can miss a registration. Then the waiter stays parked
+    /// while a slot is free.
     fn wake(&self);
 }
 
@@ -50,12 +59,32 @@ pub trait BuddyWaiter: Send + Sync + 'static {
     fn register(&self, order: usize) -> Self::Registration;
 
     /// Wake the best-scoring waiter after a block at `freed_order` becomes available.
+    ///
+    /// This method must see each registration that
+    /// [`prepare()`](WaitRegistration::prepare) armed before the block became
+    /// available. To decide that an order has no waiter, read the state that
+    /// `prepare()` writes with
+    /// [`Ordering::SeqCst`](core::sync::atomic::Ordering::SeqCst), or read it
+    /// while you hold a lock that `prepare()` holds for its write. A read with
+    /// a weaker ordering can miss a registration. Then the waiter stays parked
+    /// while a block is free.
     fn wake(&self, freed_order: usize);
 }
 
 /// Registration returned by waiter traits.
 pub trait WaitRegistration: Future<Output = ()> {
     /// Arm the registration before the post-registration allocation retry.
+    ///
+    /// The registration must be visible to `wake()` when this method returns.
+    /// The allocation loop calls this method, then makes an allocation
+    /// attempt, then awaits the registration. A free makes the memory
+    /// available, then calls `wake()`. If this method returns before the
+    /// registration is visible, the attempt and the wake can miss each other.
+    /// Then the waiter stays parked while memory is free.
+    ///
+    /// `wake()` can also read state that a different registration wrote, for
+    /// example the head of a queue. Then this method must synchronize with
+    /// that write, for example with a lock, before it returns.
     fn prepare(self: Pin<&mut Self>);
 
     /// Revoke the registration when the post-registration retry succeeds
@@ -289,11 +318,19 @@ impl NotifyWaitersInner {
 
         for order in 0..=max {
             let slot = &self.buddy_orders[order];
-            let count = slot.count.load(Ordering::Acquire);
+            // SeqCst on the two loads: the free published its block with a
+            // SeqCst write before this scan, and the wait loop has a SeqCst
+            // fence between `prepare()` and its allocation retry. These
+            // operations have one total order, so this scan and that retry
+            // cannot each miss the write of the other side. A registration
+            // can rely on a head timestamp that a different thread stored.
+            // Each store of the head timestamp is under the queue lock that
+            // `prepare()` holds, so that store is also before the fence.
+            let count = slot.count.load(Ordering::SeqCst);
             if count == 0 {
                 continue;
             }
-            let ts = slot.head_timestamp.load(AtomicOrdering::Acquire);
+            let ts = slot.head_timestamp.load(AtomicOrdering::SeqCst);
             if ts == NO_WAITERS_TIMESTAMP {
                 continue;
             }
@@ -427,7 +464,17 @@ impl Waiter for NotifyWaiters {
     }
 
     fn wake(&self) {
-        if self.inner.fixed_slot.count.load(Ordering::Acquire) > 0 {
+        // Loom gives a SeqCst load the guarantees of an Acquire load only, so
+        // it cannot see the order that the load below has against the fence
+        // in the wait loop. This fence gives the model the same order.
+        #[cfg(loom)]
+        fence(Ordering::SeqCst);
+        // SeqCst: the free published its slot with a SeqCst write before this
+        // load, and the wait loop has a SeqCst fence between `prepare()` and
+        // its allocation retry. These operations have one total order, so
+        // this load and that retry cannot each miss the write of the other
+        // side.
+        if self.inner.fixed_slot.count.load(Ordering::SeqCst) > 0 {
             self.inner.fixed_slot.notify.notify_one();
         }
     }
@@ -648,6 +695,12 @@ where
         let registration = waiters.register();
         tokio::pin!(registration);
         registration.as_mut().prepare();
+        // The retry below reads the free bitmap after `prepare()` wrote the
+        // registration. A free writes the bitmap and then reads the
+        // registration. Without a total order between the two sides, each
+        // read can miss the write of the other side: the task parks while a
+        // slot is free, and no wake comes.
+        fence(Ordering::SeqCst);
         if let Some(value) = try_allocate() {
             registration.as_mut().revoke();
             return value;
@@ -674,6 +727,9 @@ where
         let registration = waiters.register(order);
         tokio::pin!(registration);
         registration.as_mut().prepare();
+        // See `allocate_with_waiter`: the fence gives the registration and
+        // the retry one total order with the publish and the scan of a free.
+        fence(Ordering::SeqCst);
         if let Some(value) = try_allocate() {
             registration.as_mut().revoke();
             return value;
@@ -2968,6 +3024,73 @@ mod loom_tests {
             assert_eq!(entry.state.load(Ordering::Relaxed), LIVE);
             drop(entry);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
+        });
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_handoff_tests {
+    use alloc::sync::Arc;
+    use core::future::Future;
+    use core::num::NonZeroUsize;
+    use core::pin::pin;
+    use core::task::{Context, Waker};
+    use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
+    use std::task::Wake;
+
+    use loom::thread;
+
+    use crate::FixedArena;
+
+    // Loom does not model this flag. Loom runs one thread at a time, so a
+    // std atomic is sufficient to report the wake to the main thread.
+    #[derive(Default)]
+    struct Flag(AtomicBool);
+
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, StdOrdering::SeqCst);
+        }
+    }
+
+    /// The arena has one slot and a buffer holds it. The main thread polls
+    /// `allocate_async()` one time while a second thread drops the buffer.
+    /// After the join, the poll returned the buffer, or the free woke the
+    /// waiter and a second poll returns the buffer. A poll that returned
+    /// `Pending` with no wake while a sync allocation succeeds is a lost wake.
+    #[test]
+    fn loom_handoff_fixed_free_wakes_concurrent_waiter() {
+        loom::model(|| {
+            let one = NonZeroUsize::new(1).unwrap();
+            let size = NonZeroUsize::new(64).unwrap();
+            let arena = FixedArena::with_slot_capacity(one, size)
+                .build_async()
+                .unwrap();
+            let held = arena.allocate().unwrap();
+
+            let flag = Arc::new(Flag::default());
+            let waker = Waker::from(Arc::clone(&flag));
+            let mut cx = Context::from_waker(&waker);
+            let mut waiter = pin!(arena.allocate_async());
+
+            let freer = thread::spawn(move || drop(held));
+            let first = waiter.as_mut().poll(&mut cx);
+            freer.join().unwrap();
+
+            if first.is_ready() {
+                return;
+            }
+            if flag.0.load(StdOrdering::SeqCst) {
+                assert!(
+                    waiter.as_mut().poll(&mut cx).is_ready(),
+                    "the free woke the waiter, but the second poll returned Pending"
+                );
+            } else {
+                assert!(
+                    arena.allocate().is_err(),
+                    "lost wake: the poll returned Pending, the free did not wake the waiter, and the slot is free"
+                );
+            }
         });
     }
 }

@@ -6,14 +6,14 @@ pub(crate) use loom::sync::Arc;
 #[cfg(loom)]
 pub(crate) mod atomic {
     #[cfg(feature = "async-alloc")]
-    pub(crate) use loom::sync::atomic::AtomicU8;
+    pub(crate) use loom::sync::atomic::{AtomicU8, fence};
     pub(crate) use loom::sync::atomic::{AtomicUsize, Ordering};
 }
 
 #[cfg(not(loom))]
 pub(crate) mod atomic {
     #[cfg(feature = "async-alloc")]
-    pub(crate) use core::sync::atomic::AtomicU8;
+    pub(crate) use core::sync::atomic::{AtomicU8, fence};
     pub(crate) use core::sync::atomic::{AtomicUsize, Ordering};
 }
 
