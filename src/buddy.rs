@@ -313,9 +313,7 @@ impl BuddyArena {
             let left_child = block_idx * 2;
             let right_child = left_child + 1;
 
-            self.inner
-                .nonempty_orders
-                .fetch_or(1usize << child_order, Ordering::Release);
+            self.inner.mark_nonempty(child_order);
             self.inner.free_bitmaps[child_order].free(right_child);
 
             order = child_order;
@@ -749,15 +747,13 @@ impl BuddyArenaInner {
 
         loop {
             if order == self.max_order {
-                self.nonempty_orders
-                    .fetch_or(1usize << order, Ordering::Release);
+                self.mark_nonempty(order);
                 self.free_bitmaps[order].free(block_idx);
                 break;
             }
             let bitmap = &self.free_bitmaps[order];
             if !bitmap.try_claim_exact(block_idx ^ 1) {
-                self.nonempty_orders
-                    .fetch_or(1usize << order, Ordering::Release);
+                self.mark_nonempty(order);
                 bitmap.free(block_idx);
                 // A free of the buddy can publish its block between the claim
                 // attempt above and this publish. Then the two blocks are
@@ -776,6 +772,23 @@ impl BuddyArenaInner {
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &self.wake_handle {
             wake_handle.wake(order);
+        }
+    }
+
+    /// Sets the summary bit of `order`. The caller publishes a block of that
+    /// order after this call.
+    ///
+    /// Most calls find the bit set. The load makes such a call a read, so
+    /// threads that free or split at one order do not all write the summary
+    /// word. A clear between the load and the publish has the same result as
+    /// a clear between a write and the publish: the block is free and the bit
+    /// is clear. The word is a hint for that reason, and an allocation that
+    /// finds no block through it does a full scan.
+    #[inline]
+    fn mark_nonempty(&self, order: usize) {
+        let bit = 1usize << order;
+        if self.nonempty_orders.load(Ordering::Relaxed) & bit == 0 {
+            self.nonempty_orders.fetch_or(bit, Ordering::Release);
         }
     }
 
