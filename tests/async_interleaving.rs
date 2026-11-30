@@ -24,9 +24,6 @@ use arena_alligator::{
 
 const UNIT: usize = 512;
 
-/// Per-wake delivery cap of the default buddy waiter.
-const BUDDY_DELIVERY_CAP: usize = 8;
-
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
@@ -701,12 +698,10 @@ async fn buddy_order_with_streak_keeps_its_wake() {
 }
 
 /// 10 waiters at orders 9 to 0, which together fit in one order-10 block. The
-/// free of that block delivers a number of wakes equal to the per-wake cap, and
-/// each woken waiter fits. The order scores decide which orders get a wake,
-/// and this test does not assert it. The 2 waiters that are left over stay queued,
-/// and the frees of the served waiters reach them.
+/// free of that block wakes one waiter per order, and each waiter fits. No
+/// order goes without its wake, whatever the number of orders is.
 #[tokio::test(start_paused = true)]
-async fn buddy_fan_out_is_bounded_by_delivery_cap() {
+async fn buddy_free_fans_out_to_each_of_ten_orders() {
     let arena = buddy_orders(10);
     let held = arena.allocate(nz(UNIT << 10)).unwrap();
     let parked = arena.failed() + 10 * AsyncBuddyArena::PARK_ATTEMPTS;
@@ -724,23 +719,13 @@ async fn buddy_fan_out_is_bounded_by_delivery_cap() {
     }
 
     drop(held);
-    assert_eq!(woken(&waiters).len(), BUDDY_DELIVERY_CAP);
+    assert_eq!(woken(&waiters), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let done = run_woken(&mut waiters);
-    assert_eq!(done.len(), BUDDY_DELIVERY_CAP);
+    assert_eq!(done.len(), 10);
     assert_eq!(arena.failed(), parked, "a woken waiter did not fit");
-    let left_over: Vec<_> = (0..waiters.len())
-        .filter(|&i| waiters[i].is_pending())
-        .collect();
-    assert_eq!(left_over.len(), 10 - BUDDY_DELIVERY_CAP);
-    assert!(woken(&waiters).is_empty());
+    assert_eq!(arena.metrics().bytes_live, UNIT * 1023);
 
     drop(done);
-    assert_eq!(woken(&waiters), left_over);
-    let rest = run_woken(&mut waiters);
-    assert_eq!(rest.len(), left_over.len());
-    assert_eq!(arena.failed(), parked);
-
-    drop(rest);
     assert_eq!(arena.metrics().bytes_live, 0);
     assert_eq!(arena.metrics().largest_free_block, UNIT << 10);
 }
