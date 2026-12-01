@@ -89,7 +89,9 @@ fn fixed_contention(c: &mut Criterion) {
                 format!("slots_{FIXED_SLOT_COUNT}_hold_{hold_pct}pct"),
                 threads,
             );
-            group.throughput(Throughput::Elements(threads as u64));
+            // One iteration is one operation, and the threads share the
+            // iterations. Thus the throughput is the total of all threads.
+            group.throughput(Throughput::Elements(1));
             group.bench_with_input(id, &threads, |b, &threads| {
                 let arena =
                     FixedArena::with_slot_capacity(nz(FIXED_SLOT_COUNT), nz(FIXED_SLOT_CAPACITY))
@@ -118,7 +120,9 @@ fn buddy_contention(c: &mut Criterion) {
                 format!("arena_{}mb_hold_{hold_pct}pct", BUDDY_TOTAL_SIZE >> 20),
                 threads,
             );
-            group.throughput(Throughput::Elements(threads as u64));
+            // See `fixed_contention`: the throughput is the total of all
+            // threads.
+            group.throughput(Throughput::Elements(1));
             group.bench_with_input(id, &threads, |b, &threads| {
                 let arena = BuddyArena::builder(
                     BuddyGeometry::exact(nz(BUDDY_TOTAL_SIZE), nz(BUDDY_MIN_BLOCK)).unwrap(),
