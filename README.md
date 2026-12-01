@@ -329,7 +329,7 @@ mise tasks --all
 The crate is exercised under standard tests, doctests, examples, and targeted concurrency validation:
 
 - `miri` checks unsafe code paths for undefined behavior regressions.
-- `loom` models the atomic bitmap claim/release paths under many thread interleavings. The async waiter machinery is validated with targeted concurrency and cancellation tests, not loom.
+- `loom` models the atomic bitmap claim/release paths, the buddy merge path, and the async wait and wake paths under many thread interleavings. Targeted concurrency and cancellation tests also cover the async waiter machinery.
 - CI also runs formatting, clippy, docs, examples, and MSRV coverage.
 
 ## Deployment guides
