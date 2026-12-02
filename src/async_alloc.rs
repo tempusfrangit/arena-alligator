@@ -48,9 +48,10 @@ pub trait Waiter: Send + Sync + 'static {
 
 /// Wait strategy for buddy arena async allocation.
 ///
-/// Buddy arenas have per-order block sizes. Waiters register at the order
-/// matching their request, and wakes target the best candidate order via
-/// scoring.
+/// Buddy arenas have per-order block sizes. A waiter registers at the order
+/// of its request. A free block can serve a request of its order or of a
+/// lower order. Thus one call to [`wake`](BuddyWaiter::wake) gives a wake to
+/// each of these orders that has a waiter.
 ///
 /// The allocation loop makes one attempt before it registers. A request
 /// that finds a free block does not call [`register`](BuddyWaiter::register).
@@ -61,7 +62,13 @@ pub trait BuddyWaiter: Send + Sync + 'static {
     /// Register a waiter at the given allocation order.
     fn register(&self, order: usize) -> Self::Registration;
 
-    /// Wake the best-scoring waiter after a block at `freed_order` becomes available.
+    /// Wake waiters after a block of order `freed_order` becomes available.
+    ///
+    /// This method must wake at least one waiter of each order from 0 to
+    /// `freed_order` that has a waiter. One wake for each call is not
+    /// sufficient. The waiter that gets the wake can take a different free
+    /// block. Then this block stays free, and a waiter of a different order
+    /// that can use it stays parked.
     ///
     /// The arena calls this method after a free. While an async allocation
     /// call waits for a block, the arena also calls this method after an
