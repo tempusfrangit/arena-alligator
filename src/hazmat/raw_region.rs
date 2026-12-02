@@ -213,7 +213,8 @@ impl core::error::Error for RawFreezeError {}
 /// Direct pointer access to arena memory without [`Buffer`](crate::Buffer),
 /// `BufMut`, auto-spill, or length tracking. The caller tracks
 /// initialization. [`freeze`](Self::freeze) is `unsafe`: the caller
-/// guarantees the frozen range is initialized.
+/// guarantees that the frozen range is initialized and that no write to the
+/// range comes after the call.
 ///
 /// `freeze` returns ordinary [`Bytes`]. Clones, slices, and extension
 /// traits on the result keep the backing allocation pinned.
@@ -294,6 +295,11 @@ impl RawRegion {
     /// # Safety
     ///
     /// All bytes in `range` must be initialized.
+    ///
+    /// The bytes in `range` must not change after this call. Do not write to
+    /// them through a pointer that you took from the region before the call.
+    /// The returned `Bytes` and its clones and slices read these bytes as
+    /// immutable data, so such a write is undefined behavior.
     ///
     /// # Errors
     ///
