@@ -342,7 +342,7 @@ Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Status
 
-As of `0.6.0`, the API is stabilized. Any future API changes will ship with adapters rather than break the contract directly.
+As of `0.6.0`, the API is stabilized. Any future API changes will ship with adapters rather than break the contract directly. `0.7.0` is the one exception. The [changelog](CHANGELOG.md) lists its breaking changes and gives the reason.
 
 ## Contributing
 
