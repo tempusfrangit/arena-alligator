@@ -44,7 +44,7 @@ using `embedded-alloc` or similar.
 ```toml
 # Embedded / no_std: disable default features
 [dependencies]
-arena-alligator = { version = "0.6", default-features = false }
+arena-alligator = { version = "0.7", default-features = false }
 ```
 
 ### Feature flags
@@ -184,7 +184,7 @@ path unless you need the extra control.
 
 ```toml
 [dependencies]
-arena-alligator = { version = "0.6", features = ["hazmat-raw-access"] }
+arena-alligator = { version = "0.7", features = ["hazmat-raw-access"] }
 ```
 
 ```rust
@@ -221,7 +221,7 @@ With the `async-alloc` feature, both arena types support `allocate_async()`. The
 
 ```toml
 [dependencies]
-arena-alligator = { version = "0.6", features = ["async-alloc"] }
+arena-alligator = { version = "0.7", features = ["async-alloc"] }
 ```
 
 ```rust,ignore
@@ -329,7 +329,7 @@ mise tasks --all
 The crate is exercised under standard tests, doctests, examples, and targeted concurrency validation:
 
 - `miri` checks unsafe code paths for undefined behavior regressions.
-- `loom` models the atomic bitmap claim/release paths under many thread interleavings. The async waiter machinery is validated with targeted concurrency and cancellation tests, not loom.
+- `loom` models the atomic bitmap claim/release paths, the buddy merge path, and the async wait and wake paths under many thread interleavings. Targeted concurrency and cancellation tests also cover the async waiter machinery.
 - CI also runs formatting, clippy, docs, examples, and MSRV coverage.
 
 ## Deployment guides

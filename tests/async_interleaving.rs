@@ -24,9 +24,6 @@ use arena_alligator::{
 
 const UNIT: usize = 512;
 
-/// Per-wake delivery cap of the default buddy waiter.
-const BUDDY_DELIVERY_CAP: usize = 8;
-
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
@@ -656,13 +653,55 @@ async fn buddy_free_fans_out_to_lower_orders() {
     assert_eq!(arena.metrics().largest_free_block, UNIT << 4);
 }
 
-/// 10 waiters at orders 9 to 0, which together fit in one order-10 block. The
-/// free of that block delivers a number of wakes equal to the per-wake cap, and
-/// each woken waiter fits. The order scores decide which orders get a wake,
-/// and this test does not assert it. The 2 waiters that are left over stay queued,
-/// and the frees of the served waiters reach them.
+/// The default waiter puts an order last after 10 deliveries to it in
+/// sequence. Here order 1 gets 10 deliveries. Then a waiter of order 1 and a
+/// waiter of order 0 are parked, and a block of order 1 becomes free. The two
+/// waiters get a wake. A unit becomes free before the waiter of order 0 runs,
+/// and that waiter takes the unit. The waiter of order 1 takes the block.
 #[tokio::test(start_paused = true)]
-async fn buddy_fan_out_is_bounded_by_delivery_cap() {
+async fn buddy_order_with_streak_keeps_its_wake() {
+    let arena = buddy_orders(3);
+    let waiter = |order: u32| -> Driven<'_, Buffer> {
+        let arena = &arena;
+        Driven::new(Box::pin(async move {
+            arena.allocate_async(nz(UNIT << order)).await.unwrap()
+        }))
+    };
+    let block = arena.allocate(nz(UNIT << 1)).unwrap();
+    let unit = arena.allocate(nz(UNIT)).unwrap();
+    let _unit = arena.allocate(nz(UNIT)).unwrap();
+    let mut cycled = Some(arena.allocate(nz(UNIT << 1)).unwrap());
+    let _block = arena.allocate(nz(UNIT << 1)).unwrap();
+    assert!(arena.allocate(nz(UNIT)).is_err());
+
+    for _ in 0..10 {
+        let mut w = waiter(1);
+        w.park();
+        drop(cycled.take());
+        assert!(w.woken());
+        cycled = Some(w.complete());
+    }
+
+    let mut order_1 = waiter(1);
+    let mut order_0 = waiter(0);
+    order_1.park();
+    order_0.park();
+
+    drop(block);
+    assert!(order_0.woken());
+    assert!(order_1.woken(), "the order with the streak got no wake");
+    drop(unit);
+    let _served_0 = order_0.complete();
+    assert_eq!(arena.metrics().largest_free_block, UNIT << 1);
+    let _served_1 = order_1.complete();
+    assert_eq!(arena.metrics().largest_free_block, 0);
+}
+
+/// 10 waiters at orders 9 to 0, which together fit in one order-10 block. The
+/// free of that block wakes one waiter per order, and each waiter fits. No
+/// order goes without its wake, whatever the number of orders is.
+#[tokio::test(start_paused = true)]
+async fn buddy_free_fans_out_to_each_of_ten_orders() {
     let arena = buddy_orders(10);
     let held = arena.allocate(nz(UNIT << 10)).unwrap();
     let parked = arena.failed() + 10 * AsyncBuddyArena::PARK_ATTEMPTS;
@@ -680,23 +719,72 @@ async fn buddy_fan_out_is_bounded_by_delivery_cap() {
     }
 
     drop(held);
-    assert_eq!(woken(&waiters).len(), BUDDY_DELIVERY_CAP);
+    assert_eq!(woken(&waiters), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let done = run_woken(&mut waiters);
-    assert_eq!(done.len(), BUDDY_DELIVERY_CAP);
+    assert_eq!(done.len(), 10);
     assert_eq!(arena.failed(), parked, "a woken waiter did not fit");
-    let left_over: Vec<_> = (0..waiters.len())
-        .filter(|&i| waiters[i].is_pending())
-        .collect();
-    assert_eq!(left_over.len(), 10 - BUDDY_DELIVERY_CAP);
-    assert!(woken(&waiters).is_empty());
+    assert_eq!(arena.metrics().bytes_live, UNIT * 1023);
 
     drop(done);
-    assert_eq!(woken(&waiters), left_over);
-    let rest = run_woken(&mut waiters);
-    assert_eq!(rest.len(), left_over.len());
-    assert_eq!(arena.failed(), parked);
-
-    drop(rest);
     assert_eq!(arena.metrics().bytes_live, 0);
     assert_eq!(arena.metrics().largest_free_block, UNIT << 10);
+}
+
+// -- Buddy split --
+
+/// 8 waiters for one unit each, parked on a held block of 8 units. The free
+/// of that block wakes one waiter. That waiter splits the block, and each
+/// block that a split makes available wakes one more waiter. Each waiter gets
+/// its unit with one wake and no failed retry.
+#[tokio::test(start_paused = true)]
+async fn buddy_split_wakes_one_waiter_for_each_block_it_frees() {
+    let arena = buddy_orders(3);
+    let held = arena.allocate(nz(UNIT << 3)).unwrap();
+    let parked = arena.failed() + 8 * AsyncBuddyArena::PARK_ATTEMPTS;
+    let mut waiters: Vec<Driven<'_, Buffer>> = (0..8).map(|_| Driven::new(arena.alloc())).collect();
+    for w in &mut waiters {
+        w.park();
+    }
+
+    drop(held);
+    assert_eq!(woken(&waiters), [0]);
+    let first = waiters[0].complete();
+    assert_eq!(woken(&waiters), [1, 2, 3]);
+    let done = run_woken(&mut waiters);
+    assert_eq!(done.len(), 7);
+    assert_eq!(arena.failed(), parked, "a woken waiter found no unit");
+    assert_eq!(total_wakes(&waiters), 8);
+
+    drop(first);
+    drop(done);
+    assert_settled(&arena, 8);
+}
+
+/// Two waiters for one unit each, parked on a held block of 4 units. The free
+/// of that block wakes the first waiter. A sync allocation takes the block
+/// before that waiter runs, and splits it. The split must wake the second
+/// waiter, because 3 units are free.
+#[tokio::test(start_paused = true)]
+async fn buddy_split_by_sync_allocate_wakes_parked_waiter() {
+    let arena = buddy_orders(2);
+    let held = arena.allocate(nz(UNIT << 2)).unwrap();
+    let mut first = Driven::new(arena.alloc());
+    let mut second = Driven::new(arena.alloc());
+    first.park();
+    second.park();
+
+    drop(held);
+    assert!(first.woken());
+    assert!(!second.woken());
+    let stolen = arena.try_alloc().unwrap();
+    assert!(
+        second.woken(),
+        "the split left a waiter parked beside free units"
+    );
+    let served = [first.complete(), second.complete()];
+    assert_eq!(arena.bytes_live(), 3 * UNIT);
+
+    drop(stolen);
+    drop(served);
+    assert_settled(&arena, 4);
 }
