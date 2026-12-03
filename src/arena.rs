@@ -403,6 +403,7 @@ impl FixedArena {
             spec,
             dealloc,
             config: BuildConfig::new_raw_backed(),
+            _mode: core::marker::PhantomData,
         }
     }
 
@@ -477,20 +478,30 @@ impl FixedArena {
 
 /// Builder for a fixed arena backed by user-provided memory.
 ///
-/// Created via [`FixedArena::from_raw()`].
+/// Created via [`FixedArena::from_raw()`] or [`FixedArena::from_static()`].
 ///
-/// This mirrors the ordinary fixed-arena builder for post-construction
-/// policy knobs, but it does not own the backing allocation itself. The
-/// caller's `D` is erased when [`build()`](Self::build) succeeds.
-pub struct RawBackedFixedArenaBuilder<D: crate::dealloc::Dealloc> {
+/// The `Mode` parameter mirrors [`FixedArenaBuilder`]:
+///
+/// - [`Standard`] (default): builds [`FixedArena`]. Can transition to
+///   [`AutoSpill`] or [`HazmatRaw`].
+/// - [`AutoSpill`]: builds [`FixedArena`] with heap overflow fallback.
+/// - [`HazmatRaw`]: builds [`RawFixedArena`](crate::hazmat::RawFixedArena)
+///   with raw pointer access. Requires the `hazmat-raw-access` feature.
+///   With the `async-alloc` feature also enabled, `build_async()` returns an
+///   [`AsyncRawFixedArena`](crate::hazmat::AsyncRawFixedArena).
+///
+/// Raw-backed builders never prefault caller-provided memory. The caller's `D`
+/// is erased when build succeeds.
+pub struct RawBackedFixedArenaBuilder<D: crate::dealloc::Dealloc, Mode = Standard> {
     ptr: *mut u8,
     len: usize,
     spec: crate::spec::SlotSpec,
     dealloc: D,
     config: BuildConfig,
+    _mode: core::marker::PhantomData<Mode>,
 }
 
-impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D> {
+impl<D: crate::dealloc::Dealloc, Mode> RawBackedFixedArenaBuilder<D, Mode> {
     /// Set the initialization policy for allocated buffers.
     ///
     /// [`InitPolicy::Zero`] zeroes visible slot capacity on first allocation
@@ -510,19 +521,15 @@ impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D> {
         self
     }
 
-    /// Build the arena from user-provided memory.
-    ///
-    /// `SlotSpec` resolves the visible slot geometry from the supplied
-    /// region. Tail bytes that do not fit a whole aligned slot are left
-    /// unused. Raw-backed builders cannot enable prefault, so `build()`
-    /// never writes to or otherwise modifies the caller-provided region.
-    pub fn build(self) -> Result<FixedArena, BuildError> {
+    fn build_inner(
+        self,
+        #[cfg(feature = "async-alloc")] wake_handle: Option<crate::async_alloc::WakeHandle>,
+    ) -> Result<FixedArena, BuildError> {
         if self.ptr.is_null() {
             return Err(BuildError::NullPointer);
         }
         self.config.validate_alignment()?;
 
-        let page_size = self.config.page_size.resolve();
         let (slot_count, slot_capacity) = self.spec.resolve(self.len, self.config.alignment)?;
 
         let zeroed_bitmap = match self.config.init_policy {
@@ -536,28 +543,181 @@ impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D> {
             slot_capacity,
             slot_count,
             bitmap: AtomicBitmap::new(slot_count),
-            auto_spill: false,
+            auto_spill: self.config.auto_spill,
             init_policy: self.config.init_policy,
             metrics: MetricsState::new(slot_count * slot_capacity),
             zeroed_bitmap,
             dealloc: crate::dealloc::ErasedDealloc::new(self.dealloc),
             #[cfg(feature = "async-alloc")]
-            wake_handle: None,
+            wake_handle,
         };
 
-        let arena = FixedArena {
+        Ok(FixedArena {
             inner: Arc::new(inner),
-        };
+        })
+    }
 
-        if let Some(ps) = page_size {
-            prefault_region(
-                arena.inner.ptr,
-                arena.inner.slot_count * arena.inner.slot_capacity,
-                ps,
-            );
+    #[cfg(feature = "async-alloc")]
+    fn build_raw_async_parts<W>(
+        self,
+        waiters: W,
+    ) -> Result<(FixedArena, alloc::sync::Arc<W>), BuildError>
+    where
+        W: crate::async_alloc::Waiter,
+    {
+        let waiters = alloc::sync::Arc::new(waiters);
+        let arena = self.build_inner(Some(crate::async_alloc::WakeHandle::new(
+            alloc::sync::Arc::clone(&waiters),
+        )))?;
+        Ok((arena, waiters))
+    }
+}
+
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, Standard> {
+    /// Transition to [`AutoSpill`] mode. Overflow writes copy to heap, freeing
+    /// the arena slot immediately.
+    ///
+    /// Mutually exclusive with
+    /// [`hazmat_raw_access()`](Self::hazmat_raw_access) at compile time.
+    pub fn auto_spill(self) -> RawBackedFixedArenaBuilder<D, AutoSpill> {
+        RawBackedFixedArenaBuilder {
+            ptr: self.ptr,
+            len: self.len,
+            spec: self.spec,
+            dealloc: self.dealloc,
+            config: BuildConfig {
+                auto_spill: true,
+                ..self.config
+            },
+            _mode: core::marker::PhantomData,
         }
+    }
 
-        Ok(arena)
+    /// Build the arena from user-provided memory.
+    ///
+    /// `SlotSpec` resolves the visible slot geometry from the supplied
+    /// region. Tail bytes that do not fit a whole aligned slot are left
+    /// unused. Raw-backed builders cannot enable prefault, so `build()`
+    /// never writes to or otherwise modifies the caller-provided region.
+    pub fn build(self) -> Result<FixedArena, BuildError> {
+        self.build_inner(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+    }
+}
+
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, AutoSpill> {
+    /// Build the arena from user-provided memory with auto-spill enabled.
+    pub fn build(self) -> Result<FixedArena, BuildError> {
+        self.build_inner(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+    }
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, Standard> {
+    /// Transition to [`HazmatRaw`] mode.
+    ///
+    /// Mutually exclusive with [`auto_spill()`](Self::auto_spill) at compile
+    /// time.
+    ///
+    /// ```compile_fail
+    /// use core::num::NonZeroUsize;
+    /// use arena_alligator::{FixedArena, SlotSpec};
+    ///
+    /// static mut BLOCK: [u8; 4096] = [0; 4096];
+    /// #[allow(static_mut_refs)]
+    /// let _ = FixedArena::from_static(unsafe { &mut BLOCK }, SlotSpec::Count(NonZeroUsize::new(4).unwrap()))
+    ///     .auto_spill()
+    ///     .hazmat_raw_access();
+    /// ```
+    pub fn hazmat_raw_access(self) -> RawBackedFixedArenaBuilder<D, HazmatRaw> {
+        RawBackedFixedArenaBuilder {
+            ptr: self.ptr,
+            len: self.len,
+            spec: self.spec,
+            dealloc: self.dealloc,
+            config: self.config,
+            _mode: core::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, HazmatRaw> {
+    /// Build a raw-access fixed arena from user-provided memory.
+    pub fn build(self) -> Result<crate::hazmat::RawFixedArena, BuildError> {
+        self.build_inner(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+        .map(crate::hazmat::RawFixedArena)
+    }
+}
+
+#[cfg(feature = "async-alloc")]
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, Standard> {
+    /// Build an async-capable fixed arena using the default notify-based waiter.
+    pub fn build_async(self) -> Result<crate::async_alloc::AsyncFixedArena, BuildError> {
+        self.build_async_with(crate::async_alloc::NotifyWaiters::new(1))
+    }
+
+    /// Build an async-capable fixed arena with a custom waiter policy.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::async_alloc::AsyncFixedArena<W>, BuildError>
+    where
+        W: crate::async_alloc::Waiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::async_alloc::AsyncFixedArena::new(arena, waiters))
+    }
+}
+
+#[cfg(feature = "async-alloc")]
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, AutoSpill> {
+    /// Build an async-capable fixed arena with auto-spill enabled.
+    pub fn build_async(self) -> Result<crate::async_alloc::AsyncFixedArena, BuildError> {
+        self.build_async_with(crate::async_alloc::NotifyWaiters::new(1))
+    }
+
+    /// Build an async-capable fixed arena with auto-spill and a custom waiter policy.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::async_alloc::AsyncFixedArena<W>, BuildError>
+    where
+        W: crate::async_alloc::Waiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::async_alloc::AsyncFixedArena::new(arena, waiters))
+    }
+}
+
+#[cfg(all(feature = "hazmat-raw-access", feature = "async-alloc"))]
+impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D, HazmatRaw> {
+    /// Build an async raw fixed arena with the default waiter.
+    pub fn build_async(self) -> Result<crate::hazmat::AsyncRawFixedArena, BuildError> {
+        self.build_async_with(crate::async_alloc::NotifyWaiters::new(1))
+    }
+
+    /// Build an async raw fixed arena with a caller-supplied waiter.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::hazmat::AsyncRawFixedArena<W>, BuildError>
+    where
+        W: crate::async_alloc::Waiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::hazmat::AsyncRawFixedArena::new(
+            crate::hazmat::RawFixedArena(arena),
+            waiters,
+        ))
     }
 }
 
