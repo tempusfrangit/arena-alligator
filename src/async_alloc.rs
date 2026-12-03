@@ -219,9 +219,6 @@ unsafe impl<T: Send> Sync for WaiterEntry<T> {}
 /// Sentinel: no waiters at this order.
 const NO_WAITERS_TIMESTAMP: u64 = u64::MAX;
 
-/// Maximum wakes one wake call delivers across candidate orders.
-const MAX_DELIVERIES_PER_WAKE: usize = 8;
-
 /// Number of consecutive deliveries to one order after which that order goes
 /// last in the candidate list.
 const MAX_CONSECUTIVE: u32 = 10;
@@ -394,22 +391,19 @@ impl NotifyWaitersInner {
         #[cfg(loom)]
         fence(Ordering::SeqCst);
         let candidates = self.score_orders(freed_order);
-        let mut delivered: usize = 0;
 
         // Deliver one wake per candidate order. A freed block at order N can
         // serve waiters at multiple lower orders via splitting, so wakes fan
-        // out across orders rather than stopping at the first delivery.
+        // out across orders rather than stopping at the first delivery. No
+        // candidate order goes without its delivery: the woken waiters can
+        // take other blocks, and then the waiter of that order stays parked
+        // while this block is free.
         for order in candidates {
-            if delivered >= MAX_DELIVERIES_PER_WAKE {
-                break;
-            }
             let mut queue = self.buddy_orders[order].queue.lock().unwrap();
-            // Only deliveries count against the bound. A revoked entry or a
-            // failed send belongs to a cancelled registration. The loop pops each
-            // such entry one time only, so the skips cost at most one pop per
-            // cancellation. If the bound counts these entries, a run of
-            // cancellations can hide a live waiter from each subsequent free
-            // while the block is unused.
+            // A revoked entry or a failed send belongs to a cancelled
+            // registration and is not a delivery. The loop pops each such
+            // entry one time only, so the skips cost at most one pop per
+            // cancellation.
             while let Some(entry) = queue.pop_front() {
                 if entry.state.load(AtomicOrdering::Relaxed) != LIVE {
                     continue;
@@ -424,7 +418,6 @@ impl NotifyWaitersInner {
 
                     if tx.send(freed_order).is_ok() {
                         self.update_streak(order);
-                        delivered += 1;
                         break;
                     }
                     // A receiver cancellation can occur after the CAS succeeds. Then the
@@ -1918,20 +1911,13 @@ mod tests {
         tombstone
     }
 
-    /// Revoked entries in front of a live waiter must not count against the
-    /// wake bound. If they count, a run of at least `MAX_DELIVERIES_PER_WAKE`
-    /// cancellations stops each free before the live waiter, and the block
-    /// stays free.
+    /// A wake must go past the revoked entries in front of a live waiter. If
+    /// a run of cancellations stops the wake before the live waiter, the
+    /// block stays free.
     #[cfg(not(loom))]
     #[test]
     fn buddy_wake_reaches_live_waiter_behind_tombstones() {
-        for tombstones in [
-            MAX_DELIVERIES_PER_WAKE - 1,
-            MAX_DELIVERIES_PER_WAKE,
-            MAX_DELIVERIES_PER_WAKE + 1,
-            64,
-            1000,
-        ] {
+        for tombstones in [7, 8, 9, 64, 1000] {
             let waiters = NotifyWaiters::new(1);
             let slot = &waiters.inner.buddy_orders[0];
             let (live_tx, mut live_rx) = oneshot::channel::<usize>();
@@ -1963,48 +1949,51 @@ mod tests {
         }
     }
 
-    /// Tombstone skips must not remove the fan-out bound. The test puts a
-    /// tombstone run in front of a live waiter at more candidate orders than
-    /// the bound. One wake call delivers a number of wakes equal to the bound.
-    /// Each waiter that it does not reach stays queued with its count unchanged.
+    /// One wake call delivers one wake to each candidate order, and one only.
+    /// The test puts a tombstone run and two live waiters at each of 10
+    /// orders. The first waiter of each order gets the wake. The second stays
+    /// queued.
     #[cfg(not(loom))]
     #[test]
-    fn buddy_wake_delivery_bound_holds_across_tombstone_runs() {
-        let orders = MAX_DELIVERIES_PER_WAKE + 2;
+    fn buddy_wake_delivers_one_wake_to_each_candidate_order() {
+        let orders = 10;
         let waiters = NotifyWaiters::new(orders);
         let mut live = Vec::new();
         for order in 0..orders {
             let slot = &waiters.inner.buddy_orders[order];
-            let (tx, rx) = oneshot::channel::<usize>();
-            let entry = Arc::new(WaiterEntry::new(tx, order as u64));
             let mut queue = slot.queue.lock().unwrap();
-            for _ in 0..MAX_DELIVERIES_PER_WAKE {
+            for _ in 0..8 {
                 queue.push_back(revoked_entry());
             }
-            queue.push_back(Arc::clone(&entry));
-            slot.count.store(1, Ordering::Release);
+            let pair: [_; 2] = core::array::from_fn(|_| {
+                let (tx, rx) = oneshot::channel::<usize>();
+                let entry = Arc::new(WaiterEntry::new(tx, order as u64));
+                queue.push_back(Arc::clone(&entry));
+                (entry, rx)
+            });
+            slot.count.store(2, Ordering::Release);
             slot.head_timestamp
                 .store(order as u64, AtomicOrdering::Release);
-            live.push((entry, rx));
+            live.push(pair);
         }
 
         waiters.inner.buddy_wake(orders - 1);
 
-        let mut delivered = 0;
-        for (order, (entry, rx)) in live.iter_mut().enumerate() {
+        for (order, [(first, first_rx), (second, second_rx)]) in live.iter_mut().enumerate() {
             let slot = &waiters.inner.buddy_orders[order];
-            if rx.try_recv().is_ok() {
-                delivered += 1;
-                assert_eq!(entry.state.load(AtomicOrdering::Relaxed), WOKEN);
-                assert_eq!(slot.count.load(Ordering::Acquire), 0);
-            } else {
-                assert_eq!(entry.state.load(AtomicOrdering::Relaxed), LIVE);
-                assert_eq!(slot.count.load(Ordering::Acquire), 1);
-                let queue = slot.queue.lock().unwrap();
-                assert!(queue.iter().any(|queued| Arc::ptr_eq(queued, entry)));
-            }
+            assert_eq!(
+                first_rx.try_recv().ok(),
+                Some(orders - 1),
+                "order {order} got no wake"
+            );
+            assert_eq!(first.state.load(AtomicOrdering::Relaxed), WOKEN);
+            assert!(second_rx.try_recv().is_err(), "order {order} got two wakes");
+            assert_eq!(second.state.load(AtomicOrdering::Relaxed), LIVE);
+            assert_eq!(slot.count.load(Ordering::Acquire), 1);
+            let queue = slot.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert!(Arc::ptr_eq(&queue[0], second));
         }
-        assert_eq!(delivered, MAX_DELIVERIES_PER_WAKE);
     }
 
     #[cfg(not(loom))]
@@ -2092,9 +2081,8 @@ mod tests {
     }
 
     /// A failed send is a cancellation that occurs after the wake wins the CAS.
-    /// Like a revoked entry, it must not count against the wake bound. If it
-    /// counts, a run of failed sends hides the same-order survivor from this
-    /// free.
+    /// Like a revoked entry, it is not the delivery of its order. If it is, a
+    /// failed send hides the same-order survivor from this free.
     #[cfg(not(loom))]
     #[test]
     fn buddy_wake_failed_sends_do_not_hide_survivor() {
@@ -2112,14 +2100,12 @@ mod tests {
             let slot = &waiters.inner.buddy_orders[1];
             let mut failed = Vec::new();
             let (tx, mut survivor_rx) = oneshot::channel();
-            let timestamp = ORDER_BONUS_NS * 4 + DEPTH_BONUS_NS * MAX_DELIVERIES_PER_WAKE as u64;
-            let survivor = Arc::new(WaiterEntry::new(
-                tx,
-                timestamp + MAX_DELIVERIES_PER_WAKE as u64,
-            ));
+            const FAILED_SENDS: usize = 8;
+            let timestamp = ORDER_BONUS_NS * 4 + DEPTH_BONUS_NS * FAILED_SENDS as u64;
+            let survivor = Arc::new(WaiterEntry::new(tx, timestamp + FAILED_SENDS as u64));
             {
                 let mut queue = slot.queue.lock().unwrap();
-                for i in 0..MAX_DELIVERIES_PER_WAKE {
+                for i in 0..FAILED_SENDS {
                     let (tx, rx) = oneshot::channel();
                     drop(rx);
                     let entry = Arc::new(WaiterEntry::new(tx, timestamp + i as u64));
@@ -2127,8 +2113,7 @@ mod tests {
                     failed.push(entry);
                 }
                 queue.push_back(Arc::clone(&survivor));
-                slot.count
-                    .store(MAX_DELIVERIES_PER_WAKE + 1, Ordering::Release);
+                slot.count.store(FAILED_SENDS + 1, Ordering::Release);
                 slot.head_timestamp
                     .store(timestamp, AtomicOrdering::Release);
             }
@@ -2455,8 +2440,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Two waiters that always fail, with a run of `MAX_DELIVERIES_PER_WAKE * 4`
-    /// tombstones between them. Each free must cause one retry only. A retry
+    /// Two waiters that always fail, with a run of 32 tombstones between
+    /// them. Each free must cause one retry only. A retry
     /// makes two failed attempts: one before the waiter registers again and one
     /// after. The first woken waiter re-queues behind the other waiter, and its
     /// registration removes the run of tombstones. A free must not fan out
@@ -2484,7 +2469,7 @@ mod tests {
         }
         // The live head stops the prefix removal, so these cancellations stay in
         // the queue as tombstones.
-        let tombstones = MAX_DELIVERIES_PER_WAKE * 4;
+        let tombstones = 32;
         for _ in 0..tombstones {
             let mut registration = waiters.buddy_register(0);
             Pin::new(&mut registration).prepare();
@@ -2578,7 +2563,7 @@ mod tests {
         /// The free of that sync allocation must reach the other live waiter.
         #[tokio::test(flavor = "current_thread")]
         async fn requeued_waiter_does_not_strand_successor() {
-            for n in [MAX_DELIVERIES_PER_WAKE, 64] {
+            for n in [8, 64] {
                 let (arena, held, first, live) = stage(n).await;
 
                 drop(held);
@@ -2601,7 +2586,7 @@ mod tests {
         /// drop recovers must reach the waiter behind the run.
         #[tokio::test(flavor = "current_thread")]
         async fn cancelled_delivery_reaches_successor() {
-            for n in [MAX_DELIVERIES_PER_WAKE, 64] {
+            for n in [8, 64] {
                 let (_arena, held, first, live) = stage(n).await;
 
                 drop(held);
@@ -2959,7 +2944,7 @@ mod tests {
             last_cancellation_then_wake(false);
         }
 
-        const CHAIN: usize = MAX_DELIVERIES_PER_WAKE * 2;
+        const CHAIN: usize = 16;
 
         fn cancel_head_of_tombstone_chain(revoke: bool) -> (NotifyWaiters, BuddyRegistration) {
             let waiters = NotifyWaiters::new(1);
