@@ -49,7 +49,7 @@ using `embedded-alloc` or similar.
 ```toml
 # Embedded / no_std: disable default features
 [dependencies]
-arena-alligator = { version = "0.7", default-features = false }
+arena-alligator = { version = "0.8", default-features = false }
 ```
 
 ### Feature flags
@@ -189,7 +189,7 @@ path unless you need the extra control.
 
 ```toml
 [dependencies]
-arena-alligator = { version = "0.7", features = ["hazmat-raw-access"] }
+arena-alligator = { version = "0.8", features = ["hazmat-raw-access"] }
 ```
 
 ```rust
@@ -226,7 +226,7 @@ With the `async-alloc` feature, both arena types support `allocate_async()`. The
 
 ```toml
 [dependencies]
-arena-alligator = { version = "0.7", features = ["async-alloc"] }
+arena-alligator = { version = "0.8", features = ["async-alloc"] }
 ```
 
 ```rust,ignore

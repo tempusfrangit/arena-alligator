@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.8.0
+
+`0.8.0` hardens concurrent buddy and async allocation paths, adds async support to hazmat raw arenas, and brings raw-backed builders to feature parity with self-allocated builders. No breaking API changes.
+
+New features:
+
+- `AsyncRawFixedArena` and `AsyncRawBuddyArena` add `raw_alloc_async()` when both `hazmat-raw-access` and `async-alloc` are enabled.
+- `RawBackedFixedArenaBuilder` and `RawBackedBuddyArenaBuilder` gain a default `Mode = Standard` parameter and support `auto_spill()`, `hazmat_raw_access()`, `build_async()`, and `build_async_with(waiters)` while continuing to never prefault caller memory.
+
+Fixes:
+
+- Concurrent frees of sibling buddy blocks now merge reliably instead of leaving unmerged free pairs.
+- Fixed lost wakes when a free raced an async waiter registration, repaired wake delivery after cancellation or failed retry, closed the buddy oneshot receiver before drop-time recovery, and ensured buddy splits wake waiters for newly created child blocks.
+- Removed the per-wake 8-delivery cap on buddy wakes and changed buddy streak handling to demote streaked orders rather than banning them.
+- Freezing an empty `Buffer` (`len == 0`) or empty `RawRegion` range now releases the slot or block immediately (with `InitPolicy::Zero` scrubbing and async wakes) and returns `Bytes::new()`.
+- `RawBackedFixedArenaBuilder::build()` now rejects backing pointers that do not satisfy the requested slot alignment with `BuildError::InvalidAlignment`.
+- Fixed-arena metrics now record frees before the slot becomes claimable so snapshots cannot observe live bytes exceeding arena capacity.
+- Downgraded per-spill logging in `Buffer::do_spill()` from `tracing::warn!` to `tracing::debug!` and used `saturating_mul(2)` for spilled buffer sizing.
+- Fixed the `treiber_waker` example to push on `prepare()`, use `SeqCst` on empty-head checks, and forward wakes on revoke/drop.
+- Fixed Criterion contention throughput reporting so multi-thread groups report total throughput across threads rather than multiplying by thread count, and refreshed `docs/benchmarks.md`.
+
+Performance:
+
+- Removed the buddy queue lock from the fast allocation path and cancellation path.
+- Skipped redundant writes to the buddy `nonempty_orders` summary word when the order bit is already set.
+
+Docs and validation:
+
+- Added Loom models for the buddy merge path and async wait/wake handoff, plus deterministic interleaving tests and seeded cancellation soak tests.
+- Documented the `BuddyWaiter` per-order wake contract and the immutability safety requirement after `RawRegion::freeze()`.
+- Added `hazmat_fixed_raw` and `hazmat_buddy_raw` to CI example runs, updated `README.md`, `llms.txt`, and `docs/numa.md`, and named `0.7.0` as the explicit exception to the post-`0.6.0` adapter rule.
+
 ## 0.7.0
 
 `0.7.0` breaks the API contract that `0.6.0` established: breaking changes were to ship with adapters instead. That is not possible here. `AsyncBuddyArena::allocate_async()` promised to always return a `Buffer`, but a request larger than the arena can ever satisfy never resolves and the future hangs forever. An adapter over that signature would either have to invent a `Buffer` that cannot exist or keep the hang.
