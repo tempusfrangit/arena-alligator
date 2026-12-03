@@ -10,6 +10,11 @@
 //! stack head. Under real contention that CAS becomes a bottleneck, while
 //! `NotifyWaiters` spreads the work through `tokio::sync::Notify`. That is the
 //! preferred production path.
+//!
+//! The waiter contract needs the registration to be visible to `wake()` when
+//! `prepare()` returns. Thus each registration pushes an entry, also when the
+//! allocation attempt that follows succeeds. That adds to the traffic on the
+//! stack head.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -84,7 +89,11 @@ impl TreiberStack {
     fn pop_and_wake(&self) {
         let guard = epoch::pin();
         loop {
-            let head = self.head.load(Ordering::Acquire, &guard);
+            // SeqCst: this load decides if the stack has a waiter, and the
+            // contract of `Waiter::wake` needs this ordering for that
+            // decision. A weaker load can miss an entry that `prepare()`
+            // pushed before the slot became free.
+            let head = self.head.load(Ordering::SeqCst, &guard);
             let head_ref = match unsafe { head.as_ref() } {
                 Some(r) => r,
                 None => return,
@@ -161,7 +170,6 @@ impl Waiter for TreiberWaiter {
         TreiberRegistration {
             stack: Arc::clone(&self.stack),
             entry: None,
-            armed: false,
         }
     }
 
@@ -179,12 +187,24 @@ impl Waiter for TreiberWaiter {
 struct TreiberRegistration {
     stack: Arc<TreiberStack>,
     entry: Option<Arc<Entry>>,
-    armed: bool,
 }
 
 impl WaitRegistration for TreiberRegistration {
     fn prepare(self: Pin<&mut Self>) {
-        self.get_mut().armed = true;
+        let this = self.get_mut();
+        if this.entry.is_some() {
+            return;
+        }
+        // The entry must be on the stack before the allocation retry of the
+        // wait loop. If the first `poll()` pushes it, a free between the
+        // retry and the push finds an empty stack. Then the task parks
+        // while a slot is free. The first `poll()` supplies the task waker.
+        let entry = Arc::new(Entry {
+            status: AtomicU8::new(LIVE),
+            waker: Mutex::new(None),
+        });
+        this.entry = Some(Arc::clone(&entry));
+        this.stack.push(entry);
     }
 
     fn revoke(self: Pin<&mut Self>) {
@@ -194,13 +214,19 @@ impl WaitRegistration for TreiberRegistration {
 
 impl TreiberRegistration {
     fn do_revoke(&mut self) {
-        if let Some(entry) = self.entry.take() {
-            let _ =
-                entry
-                    .status
-                    .compare_exchange(LIVE, REVOKED, Ordering::AcqRel, Ordering::Relaxed);
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        if entry
+            .status
+            .compare_exchange(LIVE, REVOKED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            // A wake took this entry, and this registration does not
+            // complete. Without a forward, the wake is lost, and a different
+            // waiter stays parked while a slot is free.
+            self.stack.pop_and_wake();
         }
-        self.armed = false;
     }
 }
 
@@ -209,30 +235,19 @@ impl Future for TreiberRegistration {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if !this.armed {
+        let Some(entry) = &this.entry else {
+            return Poll::Ready(());
+        };
+
+        if entry.status.load(Ordering::Acquire) == WOKEN {
+            this.entry = None;
             return Poll::Ready(());
         }
-
-        if let Some(entry) = &this.entry {
-            if entry.status.load(Ordering::Acquire) == WOKEN {
-                this.entry = None;
-                this.armed = false;
-                return Poll::Ready(());
-            }
-            // Refresh the task waker before the second state check.
-            *entry.waker.lock().unwrap() = Some(cx.waker().clone());
-            if entry.status.load(Ordering::Acquire) == WOKEN {
-                this.entry = None;
-                this.armed = false;
-                return Poll::Ready(());
-            }
-        } else {
-            let entry = Arc::new(Entry {
-                status: AtomicU8::new(LIVE),
-                waker: Mutex::new(Some(cx.waker().clone())),
-            });
-            this.entry = Some(Arc::clone(&entry));
-            this.stack.push(entry);
+        // Refresh the task waker before the second state check.
+        *entry.waker.lock().unwrap() = Some(cx.waker().clone());
+        if entry.status.load(Ordering::Acquire) == WOKEN {
+            this.entry = None;
+            return Poll::Ready(());
         }
 
         Poll::Pending
