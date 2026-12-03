@@ -503,8 +503,8 @@ impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D> {
     /// Set the minimum alignment for each slot.
     ///
     /// Slot sizes are padded **down** to this alignment. Must be a power
-    /// of two. The caller is responsible for ensuring the backing pointer
-    /// itself satisfies this alignment.
+    /// of two, and the backing pointer must satisfy this alignment (otherwise
+    /// [`build()`](Self::build) returns [`BuildError::InvalidAlignment`]).
     pub fn alignment(mut self, align: usize) -> Self {
         self.config.alignment = align;
         self
@@ -521,6 +521,9 @@ impl<D: crate::dealloc::Dealloc> RawBackedFixedArenaBuilder<D> {
             return Err(BuildError::NullPointer);
         }
         self.config.validate_alignment()?;
+        if (self.ptr as usize) & (self.config.alignment - 1) != 0 {
+            return Err(BuildError::InvalidAlignment);
+        }
 
         let page_size = self.config.page_size.resolve();
         let (slot_count, slot_capacity) = self.spec.resolve(self.len, self.config.alignment)?;
