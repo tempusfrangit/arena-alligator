@@ -127,7 +127,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! arena-alligator = { version = "0.6", default-features = false }
+//! arena-alligator = { version = "0.7", default-features = false }
 //! ```
 
 extern crate alloc;
