@@ -57,6 +57,8 @@ let arena = FixedArena::with_slot_capacity(nz(1024), nz(4096))
     .into_inner();
 ```
 
+**Caller-managed NUMA memory.** If you allocate and bind memory directly (for example via `mbind` or `numa_alloc_onnode`), hand the region to `FixedArena::from_raw()` or `BuddyArena::from_raw()` with a matching `Dealloc` implementation. Raw-backed builders never prefault caller memory.
+
 ## Practical defaults
 
 1. Create one allocator instance per NUMA node.

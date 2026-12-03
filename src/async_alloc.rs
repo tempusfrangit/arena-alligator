@@ -502,7 +502,7 @@ impl BuddyWaiter for NotifyWaiters {
 }
 
 // ---------------------------------------------------------------------------
-// NotifyRegistration — fixed arena path (unchanged Notify-based FIFO)
+// NotifyRegistration: fixed arena path (Notify-based FIFO)
 // ---------------------------------------------------------------------------
 
 /// Registration future for fixed arena [`NotifyWaiters`].
@@ -515,7 +515,10 @@ pub struct NotifyRegistration {
 
 impl WaitRegistration for NotifyRegistration {
     fn prepare(self: Pin<&mut Self>) {
+        // SAFETY: `future` is pinned structurally and never moved; the other
+        // fields are Unpin.
         let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.future` is structurally pinned inside `self`.
         let future = unsafe { Pin::new_unchecked(&mut this.future) };
         let _ = future.enable();
         if !this.registered {
@@ -525,6 +528,7 @@ impl WaitRegistration for NotifyRegistration {
     }
 
     fn revoke(self: Pin<&mut Self>) {
+        // SAFETY: only Unpin flag fields are mutated; `future` is not moved.
         let this = unsafe { self.get_unchecked_mut() };
         if this.registered {
             this.inner.fixed_slot.count.fetch_sub(1, Ordering::Release);
@@ -544,7 +548,10 @@ impl Future for NotifyRegistration {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `future` is polled in place through a structural Pin; the
+        // other fields are Unpin.
         let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.future` is structurally pinned inside `self`.
         let poll = unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx);
         if poll.is_ready() {
             if this.registered {

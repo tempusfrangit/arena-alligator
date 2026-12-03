@@ -29,26 +29,34 @@ provides exact() and nearest() constructors for shaping the shared region.
 Core APIs:
 - FixedArena::with_slot_capacity(...)
 - FixedArena::with_arena_capacity(...)
+- FixedArena::from_raw(...) and FixedArena::from_static(...)
 - BuddyArena::builder(BuddyGeometry::exact(...) or BuddyGeometry::nearest(...))
+- BuddyArena::from_raw(...) and BuddyArena::from_static(...)
 - Buffer::freeze()
-- FixedArenaBuilder::auto_spill()
+- FixedArenaBuilder::auto_spill() and BuddyArenaBuilder::auto_spill()
 - FixedArenaBuilder::init_policy(...) and BuddyArenaBuilder::init_policy(...)
+- FixedArenaBuilder::hazmat_raw_access() and BuddyArenaBuilder::hazmat_raw_access() with feature "hazmat-raw-access" (RawFixedArena, RawBuddyArena, RawRegion)
 - BytesExt::into_owned()
 - AsyncFixedArena::allocate_async() and AsyncBuddyArena::allocate_async(...) with feature "async-alloc"
 - AsyncRawFixedArena::raw_alloc_async() and AsyncRawBuddyArena::raw_alloc_async(...) with features "hazmat-raw-access" and "async-alloc"
 - FixedArena::metrics() and BuddyArena::metrics()
 
 Memory and overflow behavior:
+- The crate is #![no_std] and depends only on alloc by default (disable default features for embedded/no_std targets).
 - Default initialization policy is InitPolicy::Uninit. This matches Rust's common writable
   uninitialized-capacity model: newly allocated arena bytes are not zero-filled automatically, and
   only written bytes become visible in frozen Bytes.
-- InitPolicy::Zero is available for security-sensitive or data-hygiene-sensitive workloads that
-  require zero-on-allocate behavior.
+- InitPolicy::Zero scrubs returned slots and blocks before marking them free and zeroes cold
+  memory on first allocation, using the zeroize crate so zeroing is not elided.
 - Writing past capacity panics by default. That follows the contract of a fixed-size BufMut.
 - auto_spill() opts into different overflow behavior by copying written data to heap-backed storage
   and releasing the arena allocation immediately.
 - BytesExt::into_owned() is the explicit post-freeze handoff from arena-backed Bytes to owned
   mutable heap storage.
+- from_raw() and from_static() build arenas on caller-provided memory (mmap, shared memory, static
+  buffers) without prefaulting the backing region.
+- hazmat-raw-access provides direct pointer access through RawRegion and unsafe freeze(range) into
+  ordinary Bytes.
 
 NUMA and page faulting:
 - One arena per NUMA node is the baseline deployment pattern on multi-socket machines.
@@ -79,6 +87,7 @@ Release notes:
 Related files:
 - README.md
 - CHANGELOG.md
+- docs/hazmat.md
 - docs/numa.md
 - docs/benchmarks.md
 - CONTRIBUTING.md
