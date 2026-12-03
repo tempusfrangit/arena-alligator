@@ -6,7 +6,9 @@ rust-version = "1.88"
 license = "MIT"
 description = "Arena allocator for bytes::Bytes with a fixed-slot fast path and buddy mode"
 repository = "https://github.com/tempusfrangit/arena-alligator"
+homepage = "https://alloc.rs"
 documentation = "https://docs.rs/arena-alligator"
+exclude = ["site/"]
 
 [dependencies]
 bytes = { version = "1.9", default-features = false }
