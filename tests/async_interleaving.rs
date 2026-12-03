@@ -656,6 +656,50 @@ async fn buddy_free_fans_out_to_lower_orders() {
     assert_eq!(arena.metrics().largest_free_block, UNIT << 4);
 }
 
+/// The default waiter puts an order last after 10 deliveries to it in
+/// sequence. Here order 1 gets 10 deliveries. Then a waiter of order 1 and a
+/// waiter of order 0 are parked, and a block of order 1 becomes free. The two
+/// waiters get a wake. A unit becomes free before the waiter of order 0 runs,
+/// and that waiter takes the unit. The waiter of order 1 takes the block.
+#[tokio::test(start_paused = true)]
+async fn buddy_order_with_streak_keeps_its_wake() {
+    let arena = buddy_orders(3);
+    let waiter = |order: u32| -> Driven<'_, Buffer> {
+        let arena = &arena;
+        Driven::new(Box::pin(async move {
+            arena.allocate_async(nz(UNIT << order)).await.unwrap()
+        }))
+    };
+    let block = arena.allocate(nz(UNIT << 1)).unwrap();
+    let unit = arena.allocate(nz(UNIT)).unwrap();
+    let _unit = arena.allocate(nz(UNIT)).unwrap();
+    let mut cycled = Some(arena.allocate(nz(UNIT << 1)).unwrap());
+    let _block = arena.allocate(nz(UNIT << 1)).unwrap();
+    assert!(arena.allocate(nz(UNIT)).is_err());
+
+    for _ in 0..10 {
+        let mut w = waiter(1);
+        w.park();
+        drop(cycled.take());
+        assert!(w.woken());
+        cycled = Some(w.complete());
+    }
+
+    let mut order_1 = waiter(1);
+    let mut order_0 = waiter(0);
+    order_1.park();
+    order_0.park();
+
+    drop(block);
+    assert!(order_0.woken());
+    assert!(order_1.woken(), "the order with the streak got no wake");
+    drop(unit);
+    let _served_0 = order_0.complete();
+    assert_eq!(arena.metrics().largest_free_block, UNIT << 1);
+    let _served_1 = order_1.complete();
+    assert_eq!(arena.metrics().largest_free_block, 0);
+}
+
 /// 10 waiters at orders 9 to 0, which together fit in one order-10 block. The
 /// free of that block delivers a number of wakes equal to the per-wake cap, and
 /// each woken waiter fits. The order scores decide which orders get a wake,
