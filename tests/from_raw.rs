@@ -600,6 +600,25 @@ fn buddy_from_static_build_preserves_contents() {
 }
 
 #[test]
+fn fixed_from_raw_misaligned_pointer_rejected() {
+    let (ptr, len, layout) = heap_block(4096, 64);
+    let misaligned = unsafe { ptr.add(1) };
+    let result = unsafe {
+        FixedArena::from_raw(
+            misaligned,
+            len - 1,
+            SlotSpec::Count(NonZeroUsize::new(4).unwrap()),
+            NoDealloc,
+        )
+    }
+    .alignment(64)
+    .build();
+
+    assert_eq!(result.unwrap_err(), BuildError::InvalidAlignment);
+    unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+#[test]
 fn fixed_from_raw_auto_spill() {
     let (ptr, len, layout) = heap_block(128, 8);
     let arena = unsafe {
