@@ -1,10 +1,11 @@
 # arena-alligator
 
 Repository: https://github.com/tempusfrangit/arena-alligator
+Homepage: https://alloc.rs
 Crate: https://crates.io/crates/arena-alligator
 Docs: https://docs.rs/arena-alligator
 DeepWiki: https://deepwiki.com/tempusfrangit/arena-alligator
-Version: 0.8.0
+Version: 0.8.1
 License: MIT
 Rust edition: 2024
 MSRV: 1.88
@@ -82,7 +83,7 @@ This repository uses mise as its task runner.
 - llms.txt is maintained as a tracked static file in the repository.
 
 Release notes:
-- CHANGELOG.md covers 0.3.0, 0.4.0, 0.5.x, 0.6.0, 0.7.0, and 0.8.0
+- CHANGELOG.md covers 0.3.0, 0.4.0, 0.5.x, 0.6.0, 0.7.0, 0.8.0, and 0.8.1
 
 Related files:
 - README.md
