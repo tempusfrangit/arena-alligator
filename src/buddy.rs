@@ -31,6 +31,10 @@ pub(crate) struct BuddyArenaInner {
     dealloc: crate::dealloc::ErasedDealloc,
     #[cfg(feature = "async-alloc")]
     pub(crate) wake_handle: Option<crate::async_alloc::BuddyWakeHandle>,
+    /// Number of async allocation calls that are in the wait loop after a
+    /// failed attempt. A split reads this count to know if it must wake.
+    #[cfg(feature = "async-alloc")]
+    pub(crate) waiting: AtomicUsize,
 }
 
 // SAFETY: buddy allocations hand out disjoint blocks. Shared metadata access
@@ -323,9 +327,40 @@ impl BuddyArena {
 
         if split_steps > 0 {
             self.inner.metrics.record_splits(split_steps);
+            #[cfg(feature = "async-alloc")]
+            self.wake_for_split(order, order + split_steps as usize - 1);
         }
 
         (order, block_idx)
+    }
+
+    /// Wakes for the blocks that a split made available: one block of each
+    /// order from `lowest` to `highest`.
+    ///
+    /// The free that made the parent block available gave one wake to each
+    /// order. The children can serve more waiters than that, so each child
+    /// gets its own wake.
+    #[cfg(feature = "async-alloc")]
+    #[inline]
+    fn wake_for_split(&self, lowest: usize, highest: usize) {
+        let Some(wake_handle) = &self.inner.wake_handle else {
+            return;
+        };
+        // Loom gives a SeqCst load the guarantees of an Acquire load only.
+        // This fence gives the model the order that the load below has
+        // against the fence in the wait loop.
+        #[cfg(loom)]
+        crate::sync::atomic::fence(Ordering::SeqCst);
+        // Most allocations split, so a split with no call in the wait loop
+        // must cost one load. The wait loop adds to this count before its
+        // fence. Thus a call that this load does not see makes its retry
+        // after the children are in the bitmaps, and the retry finds them.
+        if self.inner.waiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        for order in lowest..=highest {
+            wake_handle.wake(order);
+        }
     }
 
     pub(crate) fn block_size(&self, order: usize) -> usize {
@@ -409,6 +444,8 @@ impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D> {
             dealloc: crate::dealloc::ErasedDealloc::new(self.dealloc),
             #[cfg(feature = "async-alloc")]
             wake_handle: None,
+            #[cfg(feature = "async-alloc")]
+            waiting: AtomicUsize::new(0),
         };
 
         let arena = BuddyArena {
@@ -517,6 +554,8 @@ impl<Mode> BuddyArenaBuilder<Mode> {
             dealloc: crate::dealloc::ErasedDealloc::new(crate::dealloc::HeapDealloc::new(layout)),
             #[cfg(feature = "async-alloc")]
             wake_handle: waker,
+            #[cfg(feature = "async-alloc")]
+            waiting: AtomicUsize::new(0),
         };
 
         Ok(BuddyArena {

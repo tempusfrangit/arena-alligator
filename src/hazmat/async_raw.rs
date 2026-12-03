@@ -166,12 +166,13 @@ impl<W: BuddyWaiter> AsyncRawBuddyArena<W> {
         let Some(order) = self.inner.order_for_request(len.get()) else {
             return self.inner.raw_alloc(len);
         };
-        Ok(
-            allocate_with_buddy_waiter(self.waiters.as_ref(), order, || {
-                self.inner.raw_alloc(len).ok()
-            })
-            .await,
+        Ok(allocate_with_buddy_waiter(
+            self.waiters.as_ref(),
+            &self.inner.0.inner.waiting,
+            order,
+            || self.inner.raw_alloc(len).ok(),
         )
+        .await)
     }
 }
 

@@ -63,6 +63,12 @@ pub trait BuddyWaiter: Send + Sync + 'static {
 
     /// Wake the best-scoring waiter after a block at `freed_order` becomes available.
     ///
+    /// The arena calls this method after a free. While an async allocation
+    /// call waits for a block, the arena also calls this method after an
+    /// allocation that splits a block, one time for each block that the split
+    /// makes available. Such a call can come from the allocation attempt of a
+    /// task that has an armed registration.
+    ///
     /// This method must see each registration that
     /// [`prepare()`](WaitRegistration::prepare) armed before the block became
     /// available. To decide that an order has no waiter, read the state that
@@ -716,8 +722,28 @@ where
     }
 }
 
+/// Counts one allocation call in `waiting` for the time that the call can be
+/// parked.
+struct WaitingGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingGuard<'a> {
+    fn new(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::Release);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// `waiting` is the count that a split of the arena reads to know if it must
+/// wake.
 pub(crate) async fn allocate_with_buddy_waiter<W, T, F>(
     waiters: &W,
+    waiting: &AtomicUsize,
     order: usize,
     mut try_allocate: F,
 ) -> T
@@ -733,9 +759,13 @@ where
         }
         let registration = waiters.register(order);
         tokio::pin!(registration);
+        // The guard does not span the attempt above. Thus the split of a
+        // call that gets its block there does not wake for this call.
+        let _waiting = WaitingGuard::new(waiting);
         registration.as_mut().prepare();
         // See `allocate_with_waiter`: the fence gives the registration and
         // the retry one total order with the publish and the scan of a free.
+        // The count in `waiting` and the read of a split have the same order.
         fence(Ordering::SeqCst);
         if let Some(value) = try_allocate() {
             registration.as_mut().revoke();
@@ -837,12 +867,13 @@ impl<W: BuddyWaiter> AsyncBuddyArena<W> {
             Some(order) => order,
             None => return self.inner.allocate(len),
         };
-        Ok(
-            allocate_with_buddy_waiter(self.waiters.as_ref(), order, || {
-                self.inner.allocate(len).ok()
-            })
-            .await,
+        Ok(allocate_with_buddy_waiter(
+            self.waiters.as_ref(),
+            &self.inner.inner.waiting,
+            order,
+            || self.inner.allocate(len).ok(),
         )
+        .await)
     }
 }
 
@@ -1996,6 +2027,89 @@ mod tests {
         }
     }
 
+    /// A split calls `wake` only while an allocation call waits. Then it
+    /// calls `wake` one time for each block that it makes available.
+    #[cfg(not(loom))]
+    #[test]
+    fn buddy_split_calls_wake_only_while_a_call_waits() {
+        #[derive(Clone)]
+        struct RecordingWaiters {
+            inner: NotifyWaiters,
+            orders: Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+
+        impl BuddyWaiter for RecordingWaiters {
+            type Registration = BuddyRegistration;
+
+            fn register(&self, order: usize) -> BuddyRegistration {
+                BuddyWaiter::register(&self.inner, order)
+            }
+
+            fn wake(&self, freed_order: usize) {
+                self.orders.lock().unwrap().push(freed_order);
+                BuddyWaiter::wake(&self.inner, freed_order);
+            }
+        }
+
+        let waiters = RecordingWaiters {
+            inner: NotifyWaiters::new(4),
+            orders: Arc::default(),
+        };
+        let size = |units: usize| NonZeroUsize::new(512 * units).unwrap();
+        let arena = BuddyArena::builder(BuddyGeometry::exact(size(8), size(1)).unwrap())
+            .build_async_with(waiters.clone())
+            .unwrap();
+        let calls = || core::mem::take(&mut *waiters.orders.lock().unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let held = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake while no call waited"
+        );
+
+        let mut full = Box::pin(arena.allocate_async(size(8)));
+        assert!(full.as_mut().poll(&mut cx).is_pending());
+        let unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "an allocation with no split called wake"
+        );
+        let pair_unit = arena.allocate(size(1)).unwrap();
+        assert_eq!(calls(), [0]);
+        let next_unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "an allocation with no split called wake"
+        );
+        let quad_unit = arena.allocate(size(1)).unwrap();
+        assert_eq!(calls(), [0, 1]);
+
+        drop((held, unit, pair_unit, next_unit, quad_unit));
+        assert_eq!(calls(), [0, 1, 0, 2, 3]);
+        let Poll::Ready(Ok(buffer)) = full.as_mut().poll(&mut cx) else {
+            panic!("the call did not complete after the free of the full arena");
+        };
+        drop(buffer);
+        assert_eq!(calls(), [3]);
+        let held = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake after the call completed"
+        );
+
+        let mut dropped = Box::pin(arena.allocate_async(size(8)));
+        assert!(dropped.as_mut().poll(&mut cx).is_pending());
+        drop(dropped);
+        let unit = arena.allocate(size(1)).unwrap();
+        let pair_unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake after the caller dropped the call"
+        );
+        drop((held, unit, pair_unit));
+    }
+
     #[cfg(not(loom))]
     #[test]
     fn buddy_wake_failed_send_reaches_same_order_successor() {
@@ -2360,6 +2474,11 @@ mod tests {
         );
     }
 
+    /// The count for a wait loop that runs with no arena.
+    fn no_waiting() -> crate::sync::atomic::AtomicUsize {
+        crate::sync::atomic::AtomicUsize::new(0)
+    }
+
     /// End-to-end storm regression: one free against always-failing waiters
     /// must produce a bounded number of retries, not a self-sustaining wake
     /// loop among re-registering waiters.
@@ -2372,7 +2491,7 @@ mod tests {
             let w = Arc::clone(&waiters);
             let r = Arc::clone(&retries);
             tokio::spawn(async move {
-                allocate_with_buddy_waiter(w.as_ref(), 0, move || {
+                allocate_with_buddy_waiter(w.as_ref(), &no_waiting(), 0, move || {
                     r.fetch_add(1, AtomicOrdering::Relaxed);
                     None::<()>
                 })
@@ -2406,10 +2525,9 @@ mod tests {
 
         // Waiter A parks first (front of the queue).
         let wa = Arc::clone(&waiters);
-        let a =
-            tokio::spawn(
-                async move { allocate_with_buddy_waiter(wa.as_ref(), 0, || None::<()>).await },
-            );
+        let a = tokio::spawn(async move {
+            allocate_with_buddy_waiter(wa.as_ref(), &no_waiting(), 0, || None::<()>).await
+        });
         while waiters.inner.buddy_orders[0].count.load(Ordering::Acquire) < 1 {
             tokio::task::yield_now().await;
         }
@@ -2418,7 +2536,7 @@ mod tests {
         let wb = Arc::clone(&waiters);
         let avail = Arc::clone(&available);
         let b = tokio::spawn(async move {
-            allocate_with_buddy_waiter(wb.as_ref(), 0, move || {
+            allocate_with_buddy_waiter(wb.as_ref(), &no_waiting(), 0, move || {
                 (avail.load(AtomicOrdering::Acquire) > 0).then_some(())
             })
             .await
@@ -2454,7 +2572,7 @@ mod tests {
             let w = Arc::clone(waiters);
             let r = Arc::clone(&retries);
             tokio::spawn(async move {
-                allocate_with_buddy_waiter(w.as_ref(), 0, move || {
+                allocate_with_buddy_waiter(w.as_ref(), &no_waiting(), 0, move || {
                     r.fetch_add(1, AtomicOrdering::Relaxed);
                     None::<()>
                 })
@@ -3412,13 +3530,14 @@ mod loom_handoff_tests {
         NonZeroUsize::new(64).unwrap()
     }
 
-    /// A buffer holds all the memory of the arena. The main thread polls
-    /// `waiter` one time while a second thread drops the buffer. After the
-    /// join, the poll returned the buffer, or the free woke the waiter and a
-    /// second poll returns the buffer. A poll that returned `Pending` with no
-    /// wake while a sync allocation succeeds is a lost wake.
-    fn handoff(
-        held: Buffer,
+    /// The main thread polls `waiter` one time while a second thread runs
+    /// `other`, which makes memory available. After the join, the poll
+    /// returned the buffer, or the second thread woke the waiter and a second
+    /// poll returns the buffer. A poll that returned `Pending` with no wake
+    /// while a sync allocation succeeds is a lost wake. The value that
+    /// `other` returns stays alive during these checks.
+    fn handoff<R: Send + 'static>(
+        other: impl FnOnce() -> R + Send + 'static,
         waiter: impl Future<Output = Buffer>,
         try_allocate: impl Fn() -> Option<Buffer>,
     ) {
@@ -3427,9 +3546,9 @@ mod loom_handoff_tests {
         let mut cx = Context::from_waker(&waker);
         let mut waiter = pin!(waiter);
 
-        let freer = thread::spawn(move || drop(held));
+        let other = thread::spawn(other);
         let first = waiter.as_mut().poll(&mut cx);
-        freer.join().unwrap();
+        let _kept = other.join().unwrap();
 
         if first.is_ready() {
             return;
@@ -3437,12 +3556,12 @@ mod loom_handoff_tests {
         if flag.0.load(StdOrdering::SeqCst) {
             assert!(
                 waiter.as_mut().poll(&mut cx).is_ready(),
-                "the free woke the waiter, but the second poll returned Pending"
+                "the second thread woke the waiter, but the second poll returned Pending"
             );
         } else {
             assert!(
                 try_allocate().is_none(),
-                "lost wake: the poll returned Pending, the free did not wake the waiter, and the memory is free"
+                "lost wake: the poll returned Pending, no wake came, and the memory is free"
             );
         }
     }
@@ -3454,7 +3573,11 @@ mod loom_handoff_tests {
                 .build_async()
                 .unwrap();
             let held = arena.allocate().unwrap();
-            handoff(held, arena.allocate_async(), || arena.allocate().ok());
+            handoff(
+                move || drop(held),
+                arena.allocate_async(),
+                || arena.allocate().ok(),
+            );
         });
     }
 
@@ -3466,7 +3589,34 @@ mod loom_handoff_tests {
                 .unwrap();
             let held = arena.allocate(size()).unwrap();
             handoff(
-                held,
+                move || drop(held),
+                async { arena.allocate_async(size()).await.unwrap() },
+                || arena.allocate(size()).ok(),
+            );
+        });
+    }
+
+    /// The arena has one block of two units, and an allocation of one unit
+    /// has the claim on it. A second thread splits the block for that
+    /// allocation while the main thread polls a waiter for one unit. If the
+    /// waiter parks, the split must wake it, because the split makes the
+    /// other unit available.
+    ///
+    /// The claim comes before the spawn to keep the model small. The race
+    /// between two claims is not a part of the handoff.
+    #[test]
+    fn loom_handoff_buddy_split_wakes_concurrent_waiter() {
+        loom::model(|| {
+            let two_units = NonZeroUsize::new(128).unwrap();
+            let arena = Arc::new(
+                BuddyArena::builder(BuddyGeometry::exact(two_units, size()).unwrap())
+                    .build_async()
+                    .unwrap(),
+            );
+            let (order, block_idx) = arena.try_allocate_from_summary(1).unwrap();
+            let splitter = Arc::clone(&arena);
+            handoff(
+                move || splitter.split_down(order, block_idx, 0),
                 async { arena.allocate_async(size()).await.unwrap() },
                 || arena.allocate(size()).ok(),
             );
