@@ -13,6 +13,11 @@ Arena allocator for building `bytes::Bytes` without copying the final payload.
 
 Write into a `Buffer`, call `freeze()`, and hand off `Bytes` backed by arena memory. The slot or block returns to the arena when the last clone or slice drops.
 
+- Zero-copy `Send + 'static` `Bytes` with no arena lifetime parameters, ready to pass across async tasks, threads, or FFI boundaries.
+- Per-slot and per-block RAII reclamation: memory returns as each `Bytes` drops, without waiting for an entire arena reset.
+- Bounded memory with opt-in `allocate_async()` backpressure or `auto_spill()` heap fallback.
+- `#![no_std]` + `alloc` core, caller-managed backing memory (`from_raw()` / `from_static()`), optional raw pointer access (`hazmat-raw-access`), and `zeroize`-backed scrubbing (`InitPolicy::Zero`).
+
 `FixedArena` is the recommended high-throughput path when one slot size can cover the workload: uniform slots, a bitmap claim/release path, and predictable allocation cost.
 
 `BuddyArena` is the variable-size allocator. Use it when request sizes swing enough that one fixed slot size would waste memory or spill too often. It rounds requests up to powers of two, splits larger blocks on demand, and coalesces neighbors on release.
