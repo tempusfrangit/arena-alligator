@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.1
+
+Packaging and metadata release. No library code changes.
+
+- Set `homepage = "https://alloc.rs"` in `Cargo.toml`.
+- Added the static `alloc.rs` homepage under `site/` and excluded `site/` from the crates.io package payload.
+
 ## 0.8.0
 
 `0.8.0` hardens concurrent buddy and async allocation paths, adds async support to hazmat raw arenas, and brings raw-backed builders to feature parity with self-allocated builders. No breaking API changes.
