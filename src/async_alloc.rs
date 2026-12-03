@@ -63,6 +63,12 @@ pub trait BuddyWaiter: Send + Sync + 'static {
 
     /// Wake the best-scoring waiter after a block at `freed_order` becomes available.
     ///
+    /// The arena calls this method after a free. While an async allocation
+    /// call waits for a block, the arena also calls this method after an
+    /// allocation that splits a block, one time for each block that the split
+    /// makes available. Such a call can come from the allocation attempt of a
+    /// task that has an armed registration.
+    ///
     /// This method must see each registration that
     /// [`prepare()`](WaitRegistration::prepare) armed before the block became
     /// available. To decide that an order has no waiter, read the state that
@@ -219,10 +225,8 @@ unsafe impl<T: Send> Sync for WaiterEntry<T> {}
 /// Sentinel: no waiters at this order.
 const NO_WAITERS_TIMESTAMP: u64 = u64::MAX;
 
-/// Maximum wakes one wake call delivers across candidate orders.
-const MAX_DELIVERIES_PER_WAKE: usize = 8;
-
-/// Maximum consecutive wins by one order before it's banned.
+/// Number of consecutive deliveries to one order after which that order goes
+/// last in the candidate list.
 const MAX_CONSECUTIVE: u32 = 10;
 
 /// Nanosecond bonus per order level for scoring (higher order = looks older).
@@ -260,8 +264,9 @@ struct FixedOrderSlot {
 ///
 /// Fixed arenas use a single `Notify`-based FIFO (order 0 only).
 /// Buddy arenas use per-order mutex queues with CAS-arbitrated oneshot
-/// delivery and age-based scoring (with order and queue-depth bonuses plus
-/// an anti-monopoly streak ban) to prevent starvation.
+/// delivery and age-based scoring (with order and queue-depth bonuses). An
+/// order with a streak of deliveries goes last, so that it does not always
+/// get its delivery before the other orders.
 #[derive(Clone)]
 pub struct NotifyWaiters {
     inner: Arc<NotifyWaitersInner>,
@@ -314,9 +319,6 @@ impl NotifyWaitersInner {
         let last_winner = (streak >> 32) as usize;
         let streak_count = streak as u32;
 
-        // Collect all eligible orders first, then apply ban as post-filter.
-        // Building candidates before ban check avoids order-dependent evaluation
-        // where early-scanned orders see an empty candidate list.
         let mut candidates: Vec<(usize, u64)> = Vec::new();
 
         for order in 0..=max {
@@ -345,17 +347,13 @@ impl NotifyWaitersInner {
             candidates.push((order, effective_age));
         }
 
-        // Streak ban: remove the streak winner if it has exceeded MAX_CONSECUTIVE
-        // and there is at least one other candidate to serve instead.
-        if streak_count >= MAX_CONSECUTIVE
-            && candidates.len() > 1
-            && candidates.iter().any(|(o, _)| *o == last_winner)
-        {
-            candidates.retain(|(o, _)| *o != last_winner);
-        }
+        // The order with the streak goes last and keeps its delivery. Without
+        // a delivery, its waiter stays parked while the block is free when
+        // the waiters of the other orders do not take the block.
+        let last = (streak_count >= MAX_CONSECUTIVE).then_some(last_winner);
 
         // Sort by effective_age ascending (lowest = oldest = highest priority)
-        candidates.sort_by_key(|&(_, age)| age);
+        candidates.sort_by_key(|&(order, age)| (last == Some(order), age));
         candidates.into_iter().map(|(order, _)| order).collect()
     }
 
@@ -399,22 +397,19 @@ impl NotifyWaitersInner {
         #[cfg(loom)]
         fence(Ordering::SeqCst);
         let candidates = self.score_orders(freed_order);
-        let mut delivered: usize = 0;
 
         // Deliver one wake per candidate order. A freed block at order N can
         // serve waiters at multiple lower orders via splitting, so wakes fan
-        // out across orders rather than stopping at the first delivery.
+        // out across orders rather than stopping at the first delivery. No
+        // candidate order goes without its delivery: the woken waiters can
+        // take other blocks, and then the waiter of that order stays parked
+        // while this block is free.
         for order in candidates {
-            if delivered >= MAX_DELIVERIES_PER_WAKE {
-                break;
-            }
             let mut queue = self.buddy_orders[order].queue.lock().unwrap();
-            // Only deliveries count against the bound. A revoked entry or a
-            // failed send belongs to a cancelled registration. The loop pops each
-            // such entry one time only, so the skips cost at most one pop per
-            // cancellation. If the bound counts these entries, a run of
-            // cancellations can hide a live waiter from each subsequent free
-            // while the block is unused.
+            // A revoked entry or a failed send belongs to a cancelled
+            // registration and is not a delivery. The loop pops each such
+            // entry one time only, so the skips cost at most one pop per
+            // cancellation.
             while let Some(entry) = queue.pop_front() {
                 if entry.state.load(AtomicOrdering::Relaxed) != LIVE {
                     continue;
@@ -429,7 +424,6 @@ impl NotifyWaitersInner {
 
                     if tx.send(freed_order).is_ok() {
                         self.update_streak(order);
-                        delivered += 1;
                         break;
                     }
                     // A receiver cancellation can occur after the CAS succeeds. Then the
@@ -728,8 +722,28 @@ where
     }
 }
 
+/// Counts one allocation call in `waiting` for the time that the call can be
+/// parked.
+struct WaitingGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingGuard<'a> {
+    fn new(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::Release);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// `waiting` is the count that a split of the arena reads to know if it must
+/// wake.
 pub(crate) async fn allocate_with_buddy_waiter<W, T, F>(
     waiters: &W,
+    waiting: &AtomicUsize,
     order: usize,
     mut try_allocate: F,
 ) -> T
@@ -745,9 +759,13 @@ where
         }
         let registration = waiters.register(order);
         tokio::pin!(registration);
+        // The guard does not span the attempt above. Thus the split of a
+        // call that gets its block there does not wake for this call.
+        let _waiting = WaitingGuard::new(waiting);
         registration.as_mut().prepare();
         // See `allocate_with_waiter`: the fence gives the registration and
         // the retry one total order with the publish and the scan of a free.
+        // The count in `waiting` and the read of a split have the same order.
         fence(Ordering::SeqCst);
         if let Some(value) = try_allocate() {
             registration.as_mut().revoke();
@@ -849,12 +867,13 @@ impl<W: BuddyWaiter> AsyncBuddyArena<W> {
             Some(order) => order,
             None => return self.inner.allocate(len),
         };
-        Ok(
-            allocate_with_buddy_waiter(self.waiters.as_ref(), order, || {
-                self.inner.allocate(len).ok()
-            })
-            .await,
+        Ok(allocate_with_buddy_waiter(
+            self.waiters.as_ref(),
+            &self.inner.inner.waiting,
+            order,
+            || self.inner.allocate(len).ok(),
         )
+        .await)
     }
 }
 
@@ -1923,20 +1942,13 @@ mod tests {
         tombstone
     }
 
-    /// Revoked entries in front of a live waiter must not count against the
-    /// wake bound. If they count, a run of at least `MAX_DELIVERIES_PER_WAKE`
-    /// cancellations stops each free before the live waiter, and the block
-    /// stays free.
+    /// A wake must go past the revoked entries in front of a live waiter. If
+    /// a run of cancellations stops the wake before the live waiter, the
+    /// block stays free.
     #[cfg(not(loom))]
     #[test]
     fn buddy_wake_reaches_live_waiter_behind_tombstones() {
-        for tombstones in [
-            MAX_DELIVERIES_PER_WAKE - 1,
-            MAX_DELIVERIES_PER_WAKE,
-            MAX_DELIVERIES_PER_WAKE + 1,
-            64,
-            1000,
-        ] {
+        for tombstones in [7, 8, 9, 64, 1000] {
             let waiters = NotifyWaiters::new(1);
             let slot = &waiters.inner.buddy_orders[0];
             let (live_tx, mut live_rx) = oneshot::channel::<usize>();
@@ -1968,48 +1980,134 @@ mod tests {
         }
     }
 
-    /// Tombstone skips must not remove the fan-out bound. The test puts a
-    /// tombstone run in front of a live waiter at more candidate orders than
-    /// the bound. One wake call delivers a number of wakes equal to the bound.
-    /// Each waiter that it does not reach stays queued with its count unchanged.
+    /// One wake call delivers one wake to each candidate order, and one only.
+    /// The test puts a tombstone run and two live waiters at each of 10
+    /// orders. The first waiter of each order gets the wake. The second stays
+    /// queued.
     #[cfg(not(loom))]
     #[test]
-    fn buddy_wake_delivery_bound_holds_across_tombstone_runs() {
-        let orders = MAX_DELIVERIES_PER_WAKE + 2;
+    fn buddy_wake_delivers_one_wake_to_each_candidate_order() {
+        let orders = 10;
         let waiters = NotifyWaiters::new(orders);
         let mut live = Vec::new();
         for order in 0..orders {
             let slot = &waiters.inner.buddy_orders[order];
-            let (tx, rx) = oneshot::channel::<usize>();
-            let entry = Arc::new(WaiterEntry::new(tx, order as u64));
             let mut queue = slot.queue.lock().unwrap();
-            for _ in 0..MAX_DELIVERIES_PER_WAKE {
+            for _ in 0..8 {
                 queue.push_back(revoked_entry());
             }
-            queue.push_back(Arc::clone(&entry));
-            slot.count.store(1, Ordering::Release);
+            let pair: [_; 2] = core::array::from_fn(|_| {
+                let (tx, rx) = oneshot::channel::<usize>();
+                let entry = Arc::new(WaiterEntry::new(tx, order as u64));
+                queue.push_back(Arc::clone(&entry));
+                (entry, rx)
+            });
+            slot.count.store(2, Ordering::Release);
             slot.head_timestamp
                 .store(order as u64, AtomicOrdering::Release);
-            live.push((entry, rx));
+            live.push(pair);
         }
 
         waiters.inner.buddy_wake(orders - 1);
 
-        let mut delivered = 0;
-        for (order, (entry, rx)) in live.iter_mut().enumerate() {
+        for (order, [(first, first_rx), (second, second_rx)]) in live.iter_mut().enumerate() {
             let slot = &waiters.inner.buddy_orders[order];
-            if rx.try_recv().is_ok() {
-                delivered += 1;
-                assert_eq!(entry.state.load(AtomicOrdering::Relaxed), WOKEN);
-                assert_eq!(slot.count.load(Ordering::Acquire), 0);
-            } else {
-                assert_eq!(entry.state.load(AtomicOrdering::Relaxed), LIVE);
-                assert_eq!(slot.count.load(Ordering::Acquire), 1);
-                let queue = slot.queue.lock().unwrap();
-                assert!(queue.iter().any(|queued| Arc::ptr_eq(queued, entry)));
+            assert_eq!(
+                first_rx.try_recv().ok(),
+                Some(orders - 1),
+                "order {order} got no wake"
+            );
+            assert_eq!(first.state.load(AtomicOrdering::Relaxed), WOKEN);
+            assert!(second_rx.try_recv().is_err(), "order {order} got two wakes");
+            assert_eq!(second.state.load(AtomicOrdering::Relaxed), LIVE);
+            assert_eq!(slot.count.load(Ordering::Acquire), 1);
+            let queue = slot.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert!(Arc::ptr_eq(&queue[0], second));
+        }
+    }
+
+    /// A split calls `wake` only while an allocation call waits. Then it
+    /// calls `wake` one time for each block that it makes available.
+    #[cfg(not(loom))]
+    #[test]
+    fn buddy_split_calls_wake_only_while_a_call_waits() {
+        #[derive(Clone)]
+        struct RecordingWaiters {
+            inner: NotifyWaiters,
+            orders: Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+
+        impl BuddyWaiter for RecordingWaiters {
+            type Registration = BuddyRegistration;
+
+            fn register(&self, order: usize) -> BuddyRegistration {
+                BuddyWaiter::register(&self.inner, order)
+            }
+
+            fn wake(&self, freed_order: usize) {
+                self.orders.lock().unwrap().push(freed_order);
+                BuddyWaiter::wake(&self.inner, freed_order);
             }
         }
-        assert_eq!(delivered, MAX_DELIVERIES_PER_WAKE);
+
+        let waiters = RecordingWaiters {
+            inner: NotifyWaiters::new(4),
+            orders: Arc::default(),
+        };
+        let size = |units: usize| NonZeroUsize::new(512 * units).unwrap();
+        let arena = BuddyArena::builder(BuddyGeometry::exact(size(8), size(1)).unwrap())
+            .build_async_with(waiters.clone())
+            .unwrap();
+        let calls = || core::mem::take(&mut *waiters.orders.lock().unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let held = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake while no call waited"
+        );
+
+        let mut full = Box::pin(arena.allocate_async(size(8)));
+        assert!(full.as_mut().poll(&mut cx).is_pending());
+        let unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "an allocation with no split called wake"
+        );
+        let pair_unit = arena.allocate(size(1)).unwrap();
+        assert_eq!(calls(), [0]);
+        let next_unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "an allocation with no split called wake"
+        );
+        let quad_unit = arena.allocate(size(1)).unwrap();
+        assert_eq!(calls(), [0, 1]);
+
+        drop((held, unit, pair_unit, next_unit, quad_unit));
+        assert_eq!(calls(), [0, 1, 0, 2, 3]);
+        let Poll::Ready(Ok(buffer)) = full.as_mut().poll(&mut cx) else {
+            panic!("the call did not complete after the free of the full arena");
+        };
+        drop(buffer);
+        assert_eq!(calls(), [3]);
+        let held = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake after the call completed"
+        );
+
+        let mut dropped = Box::pin(arena.allocate_async(size(8)));
+        assert!(dropped.as_mut().poll(&mut cx).is_pending());
+        drop(dropped);
+        let unit = arena.allocate(size(1)).unwrap();
+        let pair_unit = arena.allocate(size(1)).unwrap();
+        assert!(
+            calls().is_empty(),
+            "a split called wake after the caller dropped the call"
+        );
+        drop((held, unit, pair_unit));
     }
 
     #[cfg(not(loom))]
@@ -2097,9 +2195,8 @@ mod tests {
     }
 
     /// A failed send is a cancellation that occurs after the wake wins the CAS.
-    /// Like a revoked entry, it must not count against the wake bound. If it
-    /// counts, a run of failed sends hides the same-order survivor from this
-    /// free.
+    /// Like a revoked entry, it is not the delivery of its order. If it is, a
+    /// failed send hides the same-order survivor from this free.
     #[cfg(not(loom))]
     #[test]
     fn buddy_wake_failed_sends_do_not_hide_survivor() {
@@ -2117,14 +2214,12 @@ mod tests {
             let slot = &waiters.inner.buddy_orders[1];
             let mut failed = Vec::new();
             let (tx, mut survivor_rx) = oneshot::channel();
-            let timestamp = ORDER_BONUS_NS * 4 + DEPTH_BONUS_NS * MAX_DELIVERIES_PER_WAKE as u64;
-            let survivor = Arc::new(WaiterEntry::new(
-                tx,
-                timestamp + MAX_DELIVERIES_PER_WAKE as u64,
-            ));
+            const FAILED_SENDS: usize = 8;
+            let timestamp = ORDER_BONUS_NS * 4 + DEPTH_BONUS_NS * FAILED_SENDS as u64;
+            let survivor = Arc::new(WaiterEntry::new(tx, timestamp + FAILED_SENDS as u64));
             {
                 let mut queue = slot.queue.lock().unwrap();
-                for i in 0..MAX_DELIVERIES_PER_WAKE {
+                for i in 0..FAILED_SENDS {
                     let (tx, rx) = oneshot::channel();
                     drop(rx);
                     let entry = Arc::new(WaiterEntry::new(tx, timestamp + i as u64));
@@ -2132,8 +2227,7 @@ mod tests {
                     failed.push(entry);
                 }
                 queue.push_back(Arc::clone(&survivor));
-                slot.count
-                    .store(MAX_DELIVERIES_PER_WAKE + 1, Ordering::Release);
+                slot.count.store(FAILED_SENDS + 1, Ordering::Release);
                 slot.head_timestamp
                     .store(timestamp, AtomicOrdering::Release);
             }
@@ -2201,6 +2295,63 @@ mod tests {
         assert_eq!(waiters.inner.streak_state.load(AtomicOrdering::Relaxed), 3);
         drop(failed);
         assert_eq!(slot.count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(not(loom))]
+    fn streak(order: u64, count: u32) -> u64 {
+        (order << 32) | u64::from(count)
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn score_orders_puts_order_with_streak_last() {
+        let waiters = NotifyWaiters::new(3);
+        let mut registrations = Vec::new();
+        for order in 0..3 {
+            let mut registration = waiters.buddy_register(order);
+            Pin::new(&mut registration).prepare();
+            // These timestamps make the scores go up with the order.
+            waiters.inner.buddy_orders[order]
+                .head_timestamp
+                .store((order as u64 + 1) * 1_000_000, AtomicOrdering::Release);
+            registrations.push(registration);
+        }
+        let set = |state| {
+            waiters
+                .inner
+                .streak_state
+                .store(state, AtomicOrdering::Relaxed)
+        };
+
+        set(streak(0, MAX_CONSECUTIVE - 1));
+        assert_eq!(waiters.inner.score_orders(2), [0, 1, 2]);
+        set(streak(0, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(2), [1, 2, 0]);
+        set(streak(1, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(2), [0, 2, 1]);
+        set(streak(2, MAX_CONSECUTIVE));
+        assert_eq!(waiters.inner.score_orders(1), [0, 1]);
+    }
+
+    /// The delivery to the other candidate order fails, and that order has
+    /// no other waiter. The order with the streak must get the wake.
+    #[cfg(not(loom))]
+    #[test]
+    fn buddy_wake_reaches_order_with_streak_after_failed_send() {
+        let waiters = NotifyWaiters::new(2);
+        let mut with_streak = waiters.buddy_register(0);
+        Pin::new(&mut with_streak).prepare();
+        waiters
+            .inner
+            .streak_state
+            .store(streak(0, MAX_CONSECUTIVE), AtomicOrdering::Relaxed);
+        let mut failed = waiters.buddy_register(1);
+        Pin::new(&mut failed).prepare();
+        drop(failed.rx.take());
+
+        waiters.inner.buddy_wake(1);
+
+        assert_eq!(with_streak.rx.as_mut().unwrap().try_recv(), Ok(1));
     }
 
     // -- Wake propagation regression tests --
@@ -2323,6 +2474,11 @@ mod tests {
         );
     }
 
+    /// The count for a wait loop that runs with no arena.
+    fn no_waiting() -> crate::sync::atomic::AtomicUsize {
+        crate::sync::atomic::AtomicUsize::new(0)
+    }
+
     /// End-to-end storm regression: one free against always-failing waiters
     /// must produce a bounded number of retries, not a self-sustaining wake
     /// loop among re-registering waiters.
@@ -2335,7 +2491,7 @@ mod tests {
             let w = Arc::clone(&waiters);
             let r = Arc::clone(&retries);
             tokio::spawn(async move {
-                allocate_with_buddy_waiter(w.as_ref(), 0, move || {
+                allocate_with_buddy_waiter(w.as_ref(), &no_waiting(), 0, move || {
                     r.fetch_add(1, AtomicOrdering::Relaxed);
                     None::<()>
                 })
@@ -2369,10 +2525,9 @@ mod tests {
 
         // Waiter A parks first (front of the queue).
         let wa = Arc::clone(&waiters);
-        let a =
-            tokio::spawn(
-                async move { allocate_with_buddy_waiter(wa.as_ref(), 0, || None::<()>).await },
-            );
+        let a = tokio::spawn(async move {
+            allocate_with_buddy_waiter(wa.as_ref(), &no_waiting(), 0, || None::<()>).await
+        });
         while waiters.inner.buddy_orders[0].count.load(Ordering::Acquire) < 1 {
             tokio::task::yield_now().await;
         }
@@ -2381,7 +2536,7 @@ mod tests {
         let wb = Arc::clone(&waiters);
         let avail = Arc::clone(&available);
         let b = tokio::spawn(async move {
-            allocate_with_buddy_waiter(wb.as_ref(), 0, move || {
+            allocate_with_buddy_waiter(wb.as_ref(), &no_waiting(), 0, move || {
                 (avail.load(AtomicOrdering::Acquire) > 0).then_some(())
             })
             .await
@@ -2403,8 +2558,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Two waiters that always fail, with a run of `MAX_DELIVERIES_PER_WAKE * 4`
-    /// tombstones between them. Each free must cause one retry only. A retry
+    /// Two waiters that always fail, with a run of 32 tombstones between
+    /// them. Each free must cause one retry only. A retry
     /// makes two failed attempts: one before the waiter registers again and one
     /// after. The first woken waiter re-queues behind the other waiter, and its
     /// registration removes the run of tombstones. A free must not fan out
@@ -2417,7 +2572,7 @@ mod tests {
             let w = Arc::clone(waiters);
             let r = Arc::clone(&retries);
             tokio::spawn(async move {
-                allocate_with_buddy_waiter(w.as_ref(), 0, move || {
+                allocate_with_buddy_waiter(w.as_ref(), &no_waiting(), 0, move || {
                     r.fetch_add(1, AtomicOrdering::Relaxed);
                     None::<()>
                 })
@@ -2432,7 +2587,7 @@ mod tests {
         }
         // The live head stops the prefix removal, so these cancellations stay in
         // the queue as tombstones.
-        let tombstones = MAX_DELIVERIES_PER_WAKE * 4;
+        let tombstones = 32;
         for _ in 0..tombstones {
             let mut registration = waiters.buddy_register(0);
             Pin::new(&mut registration).prepare();
@@ -2526,7 +2681,7 @@ mod tests {
         /// The free of that sync allocation must reach the other live waiter.
         #[tokio::test(flavor = "current_thread")]
         async fn requeued_waiter_does_not_strand_successor() {
-            for n in [MAX_DELIVERIES_PER_WAKE, 64] {
+            for n in [8, 64] {
                 let (arena, held, first, live) = stage(n).await;
 
                 drop(held);
@@ -2549,7 +2704,7 @@ mod tests {
         /// drop recovers must reach the waiter behind the run.
         #[tokio::test(flavor = "current_thread")]
         async fn cancelled_delivery_reaches_successor() {
-            for n in [MAX_DELIVERIES_PER_WAKE, 64] {
+            for n in [8, 64] {
                 let (_arena, held, first, live) = stage(n).await;
 
                 drop(held);
@@ -2907,7 +3062,7 @@ mod tests {
             last_cancellation_then_wake(false);
         }
 
-        const CHAIN: usize = MAX_DELIVERIES_PER_WAKE * 2;
+        const CHAIN: usize = 16;
 
         fn cancel_head_of_tombstone_chain(revoke: bool) -> (NotifyWaiters, BuddyRegistration) {
             let waiters = NotifyWaiters::new(1);
@@ -3375,13 +3530,14 @@ mod loom_handoff_tests {
         NonZeroUsize::new(64).unwrap()
     }
 
-    /// A buffer holds all the memory of the arena. The main thread polls
-    /// `waiter` one time while a second thread drops the buffer. After the
-    /// join, the poll returned the buffer, or the free woke the waiter and a
-    /// second poll returns the buffer. A poll that returned `Pending` with no
-    /// wake while a sync allocation succeeds is a lost wake.
-    fn handoff(
-        held: Buffer,
+    /// The main thread polls `waiter` one time while a second thread runs
+    /// `other`, which makes memory available. After the join, the poll
+    /// returned the buffer, or the second thread woke the waiter and a second
+    /// poll returns the buffer. A poll that returned `Pending` with no wake
+    /// while a sync allocation succeeds is a lost wake. The value that
+    /// `other` returns stays alive during these checks.
+    fn handoff<R: Send + 'static>(
+        other: impl FnOnce() -> R + Send + 'static,
         waiter: impl Future<Output = Buffer>,
         try_allocate: impl Fn() -> Option<Buffer>,
     ) {
@@ -3390,9 +3546,9 @@ mod loom_handoff_tests {
         let mut cx = Context::from_waker(&waker);
         let mut waiter = pin!(waiter);
 
-        let freer = thread::spawn(move || drop(held));
+        let other = thread::spawn(other);
         let first = waiter.as_mut().poll(&mut cx);
-        freer.join().unwrap();
+        let _kept = other.join().unwrap();
 
         if first.is_ready() {
             return;
@@ -3400,12 +3556,12 @@ mod loom_handoff_tests {
         if flag.0.load(StdOrdering::SeqCst) {
             assert!(
                 waiter.as_mut().poll(&mut cx).is_ready(),
-                "the free woke the waiter, but the second poll returned Pending"
+                "the second thread woke the waiter, but the second poll returned Pending"
             );
         } else {
             assert!(
                 try_allocate().is_none(),
-                "lost wake: the poll returned Pending, the free did not wake the waiter, and the memory is free"
+                "lost wake: the poll returned Pending, no wake came, and the memory is free"
             );
         }
     }
@@ -3417,7 +3573,11 @@ mod loom_handoff_tests {
                 .build_async()
                 .unwrap();
             let held = arena.allocate().unwrap();
-            handoff(held, arena.allocate_async(), || arena.allocate().ok());
+            handoff(
+                move || drop(held),
+                arena.allocate_async(),
+                || arena.allocate().ok(),
+            );
         });
     }
 
@@ -3429,7 +3589,34 @@ mod loom_handoff_tests {
                 .unwrap();
             let held = arena.allocate(size()).unwrap();
             handoff(
-                held,
+                move || drop(held),
+                async { arena.allocate_async(size()).await.unwrap() },
+                || arena.allocate(size()).ok(),
+            );
+        });
+    }
+
+    /// The arena has one block of two units, and an allocation of one unit
+    /// has the claim on it. A second thread splits the block for that
+    /// allocation while the main thread polls a waiter for one unit. If the
+    /// waiter parks, the split must wake it, because the split makes the
+    /// other unit available.
+    ///
+    /// The claim comes before the spawn to keep the model small. The race
+    /// between two claims is not a part of the handoff.
+    #[test]
+    fn loom_handoff_buddy_split_wakes_concurrent_waiter() {
+        loom::model(|| {
+            let two_units = NonZeroUsize::new(128).unwrap();
+            let arena = Arc::new(
+                BuddyArena::builder(BuddyGeometry::exact(two_units, size()).unwrap())
+                    .build_async()
+                    .unwrap(),
+            );
+            let (order, block_idx) = arena.try_allocate_from_summary(1).unwrap();
+            let splitter = Arc::clone(&arena);
+            handoff(
+                move || splitter.split_down(order, block_idx, 0),
                 async { arena.allocate_async(size()).await.unwrap() },
                 || arena.allocate(size()).ok(),
             );
