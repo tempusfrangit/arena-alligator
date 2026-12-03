@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>alloc.rs — arena-alligator</title>
+  <meta name="description" content="Arena allocator for building bytes::Bytes without copying the final payload. Fixed-slot and buddy modes, #![no_std] + alloc, Miri and Loom verified.">
+  <style>
+    :root {
+      --bg: #141514;
+      --bg-alt: #1b1d1b;
+      --ink: #e8e8e2;
+      --ink-soft: #a0a49e;
+      --ink-faint: #6f746e;
+      --rule: #2a2d2b;
+      --rule-strong: #454a46;
+      --green: #38a169;
+      --green-solid: #166439;
+      --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
+      --sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--green);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1px;
+    }
+    a:hover { color: var(--ink); }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.88em;
+    }
+
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Top bar */
+    header {
+      border-bottom: 1px solid var(--rule-strong);
+      padding: 18px 0;
+    }
+    .topbar {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .site-id {
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 1rem;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .site-id span {
+      font-weight: 400;
+      color: var(--ink-faint);
+      margin-left: 8px;
+      font-size: 0.85rem;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+    }
+    nav a {
+      color: var(--ink-soft);
+      text-decoration: none;
+    }
+    nav a:hover { color: var(--green); text-decoration: underline; }
+
+    /* Intro */
+    .intro {
+      padding: 40px 0 32px;
+      display: grid;
+      grid-template-columns: 1fr 220px;
+      gap: 32px;
+      align-items: center;
+      border-bottom: 1px solid var(--rule);
+    }
+    .intro h1 {
+      font-size: 1.9rem;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .intro p {
+      color: var(--ink-soft);
+      margin-bottom: 18px;
+      max-width: 560px;
+    }
+    .logo-box {
+      display: flex;
+      justify-content: flex-end;
+    }
+    .logo-box img {
+      width: 210px;
+      max-width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .install-line {
+      display: inline-flex;
+      align-items: stretch;
+      border: 1px solid var(--rule-strong);
+      background: var(--bg-alt);
+      font-family: var(--mono);
+      font-size: 0.85rem;
+    }
+    .install-line span {
+      padding: 7px 12px;
+    }
+    .install-line button {
+      border: none;
+      border-left: 1px solid var(--rule-strong);
+      background: var(--bg);
+      color: var(--ink-soft);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      padding: 0 12px;
+      cursor: pointer;
+    }
+    .install-line button:hover {
+      background: var(--green-solid);
+      color: #fffffb;
+    }
+
+    .meta-strip {
+      margin-top: 14px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--ink-faint);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    /* Sections */
+    section {
+      padding: 32px 0;
+      border-bottom: 1px solid var(--rule);
+    }
+    section:last-of-type { border-bottom: none; }
+
+    h2 {
+      font-size: 1.1rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin-bottom: 14px;
+      font-family: var(--mono);
+    }
+    h2::before {
+      content: "## ";
+      color: var(--green);
+      font-weight: 400;
+    }
+
+    .why-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px 32px;
+      margin-top: 8px;
+    }
+    .why-item h3 {
+      font-size: 0.94rem;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }
+    .why-item p {
+      font-size: 0.9rem;
+      color: var(--ink-soft);
+      line-height: 1.58;
+    }
+
+    ul.facts {
+      list-style: none;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px 28px;
+      margin-top: 6px;
+    }
+    ul.facts li {
+      border-left: 2px solid var(--green-solid);
+      padding-left: 12px;
+      font-size: 0.92rem;
+      color: var(--ink-soft);
+    }
+    ul.facts strong {
+      display: block;
+      color: var(--ink);
+      font-size: 0.92rem;
+      margin-bottom: 2px;
+    }
+
+    /* Code tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--rule-strong);
+    }
+    .tab {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: none;
+      padding: 7px 13px;
+      color: var(--ink-soft);
+      cursor: pointer;
+      margin-bottom: -1px;
+    }
+    .tab:hover { color: var(--ink); }
+    .tab.active {
+      background: var(--bg-alt);
+      border-color: var(--rule-strong);
+      border-bottom: 1px solid var(--bg-alt);
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .code-panel {
+      display: none;
+      background: var(--bg-alt);
+      border: 1px solid var(--rule-strong);
+      border-top: none;
+      padding: 16px 18px;
+      overflow-x: auto;
+    }
+    .code-panel.active { display: block; }
+    pre {
+      font-family: var(--mono);
+      font-size: 0.83rem;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+    .kw { color: var(--green); }
+    .cm { color: var(--ink-faint); }
+    .str { color: #d6a45c; }
+
+    /* Lifecycle mermaid diagram */
+    .diagram-box {
+      background: var(--bg-alt);
+      border: 1px solid var(--rule-strong);
+      padding: 20px 18px;
+      overflow-x: auto;
+      display: flex;
+      justify-content: center;
+    }
+    .diagram-box .mermaid {
+      width: 100%;
+      display: flex;
+      justify-content: center;
+    }
+    .diagram-box svg {
+      max-width: 100%;
+      height: auto;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+      margin-top: 10px;
+    }
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--rule);
+      text-align: left;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--ink-soft);
+      border-bottom: 1px solid var(--rule-strong);
+    }
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    tbody tr:hover { background: var(--bg-alt); }
+
+    footer {
+      border-top: 1px solid var(--rule-strong);
+      padding: 20px 0 40px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--ink-faint);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .intro { grid-template-columns: 1fr; }
+      .logo-box { justify-content: flex-start; }
+      ul.facts, .why-list { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap topbar">
+      <a class="site-id" href="#">alloc.rs <span>arena-alligator 0.8.0</span></a>
+      <nav>
+        <a href="#usage">usage</a>
+        <a href="#why">why</a>
+        <a href="#lifecycle">lifecycle</a>
+        <a href="#benchmarks">benchmarks</a>
+        <a href="#features">features</a>
+        <a href="https://docs.rs/arena-alligator">docs.rs</a>
+        <a href="https://crates.io/crates/arena-alligator">crates.io</a>
+        <a href="https://github.com/tempusfrangit/arena-alligator">github</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="intro">
+      <div>
+        <h1>Arena allocator for zero-copy <code>bytes::Bytes</code>.</h1>
+        <p>
+          Write into a <code>Buffer</code>, call <code>freeze()</code>, and hand off <code>Send + 'static</code> <code>Bytes</code> backed by arena memory. Each slot or block returns to the arena when its final clone or slice drops.
+        </p>
+        <div class="install-line">
+          <span id="dep">arena-alligator = "0.8"</span>
+          <button type="button" onclick="copyDep(this)">copy</button>
+        </div>
+        <div class="meta-strip">
+          <span>#![no_std] + alloc</span>
+          <span>Rust 2024</span>
+          <span>MSRV 1.88</span>
+          <span>Miri + Loom</span>
+          <span>MIT</span>
+        </div>
+      </div>
+      <div class="logo-box">
+        <img src="logo.svg" alt="Arena Alligator">
+      </div>
+    </div>
+
+    <section id="usage">
+      <h2>usage</h2>
+      <div class="tabs">
+        <button class="tab active" onclick="showTab('fixed', this)">fixed</button>
+        <button class="tab" onclick="showTab('buddy', this)">buddy</button>
+        <button class="tab" onclick="showTab('async', this)">async</button>
+        <button class="tab" onclick="showTab('raw', this)">from_raw</button>
+        <button class="tab" onclick="showTab('hazmat', this)">hazmat</button>
+        <button class="tab" onclick="showTab('zero', this)">zeroize</button>
+      </div>
+
+      <div class="code-panel active" id="tab-fixed"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> arena_alligator::FixedArena;
+<span class="kw">use</span> bytes::BufMut;
+
+<span class="kw">let</span> arena = FixedArena::with_slot_capacity(
+    NonZeroUsize::new(1024).unwrap(),
+    NonZeroUsize::new(4096).unwrap(),
+).build()?;
+
+<span class="kw">let mut</span> buf = arena.allocate()?;
+buf.put_slice(<span class="str">b"request payload"</span>);
+<span class="kw">let</span> bytes = buf.freeze(); <span class="cm">// slot frees when the last clone or slice drops</span></pre></div>
+
+      <div class="code-panel" id="tab-buddy"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> arena_alligator::{BuddyArena, BuddyGeometry};
+<span class="kw">use</span> bytes::BufMut;
+
+<span class="kw">let</span> arena = BuddyArena::builder(
+    BuddyGeometry::exact(
+        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        NonZeroUsize::new(256).unwrap(),
+    )?,
+).build()?;
+
+<span class="kw">let mut</span> buf = arena.allocate(NonZeroUsize::new(8192).unwrap())?;
+buf.put_slice(&amp;[0u8; 8192]);
+<span class="kw">let</span> bytes = buf.freeze();</pre></div>
+
+      <div class="code-panel" id="tab-async"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> std::sync::Arc;
+<span class="kw">use</span> arena_alligator::FixedArena;
+
+<span class="kw">let</span> arena = Arc::new(
+    FixedArena::with_slot_capacity(
+        NonZeroUsize::new(64).unwrap(),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .build_async()?,
+);
+
+<span class="kw">let mut</span> buf = arena.allocate_async().<span class="kw">await</span>;</pre></div>
+
+      <div class="code-panel" id="tab-raw"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> arena_alligator::{FixedArena, SlotSpec};
+
+<span class="kw">static mut</span> BLOCK: [u8; 4096] = [0; 4096];
+
+<span class="cm">// from_raw() accepts any pointer, length, and Dealloc strategy without prefaulting.</span>
+<span class="kw">let</span> arena = FixedArena::from_static(
+    <span class="kw">unsafe</span> { &amp;<span class="kw">mut</span> BLOCK },
+    SlotSpec::Count(NonZeroUsize::new(4).unwrap()),
+).build()?;</pre></div>
+
+      <div class="code-panel" id="tab-hazmat"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> arena_alligator::FixedArena;
+
+<span class="kw">let</span> arena = FixedArena::with_slot_capacity(
+    NonZeroUsize::new(16).unwrap(),
+    NonZeroUsize::new(256).unwrap(),
+)
+.hazmat_raw_access()
+.build()?;
+
+<span class="kw">let mut</span> raw = arena.raw_alloc()?;
+<span class="kw">unsafe</span> { core::ptr::copy_nonoverlapping(<span class="str">b"hello"</span>.as_ptr(), raw.as_mut_ptr().add(4), 5) };
+<span class="kw">let</span> payload = <span class="kw">unsafe</span> { raw.freeze(4..9) }?;</pre></div>
+
+      <div class="code-panel" id="tab-zero"><pre><span class="kw">use</span> core::num::NonZeroUsize;
+<span class="kw">use</span> arena_alligator::{FixedArena, InitPolicy};
+
+<span class="kw">let</span> arena = FixedArena::with_slot_capacity(
+    NonZeroUsize::new(1024).unwrap(),
+    NonZeroUsize::new(4096).unwrap(),
+)
+.init_policy(InitPolicy::Zero) <span class="cm">// scrubs on return + cold first alloc via zeroize</span>
+.build()?;</pre></div>
+    </section>
+
+    <section id="why">
+      <h2>why arena-alligator</h2>
+      <ul class="facts">
+        <li>
+          <strong>Off the global heap</strong>
+          Pre-allocated contiguous memory with lock-free bitmap claims (<code>FixedArena</code>) or power-of-two split/coalesce (<code>BuddyArena</code>) keeps steady-state allocation predictable.
+        </li>
+        <li>
+          <strong>No arena lifetimes</strong>
+          <code>freeze()</code> returns ordinary <code>Send + 'static</code> <code>Bytes</code>; pass clones and slices across async tasks or FFI and reclaim each slot as soon as its last ref drops.
+        </li>
+        <li>
+          <strong>Hard memory bounds</strong>
+          Cap memory up front instead of OOMing on slow consumers: fail fast (<code>ArenaFull</code>), park on <code>allocate_async()</code>, or opt into <code>auto_spill()</code>.
+        </li>
+        <li>
+          <strong>Bring your own memory &amp; scrub on reuse</strong>
+          Hand <code>mmap</code> or static buffers to <code>from_raw()</code> / <code>from_static()</code> without prefaulting, opt into <code>hazmat-raw-access</code>, or scrub slots via <code>zeroize</code> with <code>InitPolicy::Zero</code>.
+        </li>
+      </ul>
+    </section>
+
+    <section id="lifecycle">
+      <h2>ownership lifecycle</h2>
+      <div class="diagram-box">
+        <pre class="mermaid">
+flowchart TD
+    A["arena.allocate()"] -->|"claim slot / split block"| B["Buffer (BufMut)"]
+    B -->|"freeze()"| C["bytes::Bytes (Send + 'static, cloneable / sliceable)"]
+    B -->|"drop / abandon()"| R["Release slot or block"]
+    B -->|"auto_spill() overflow"| S["Heap BytesMut (slot freed immediately)"]
+    C -->|"last clone & slice drop"| R
+    S --> R
+    R -->|"zeroize if InitPolicy::Zero"| F["Bitmap free / buddy coalesce + wake async waiter"]
+
+    classDef accent fill:#166439,stroke:#38a169,color:#fffffb,stroke-width:1.5px;
+    classDef box fill:#141514,stroke:#454a46,color:#e8e8e2,stroke-width:1px;
+    class A,B,S,R box;
+    class C,F accent;
+        </pre>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <h2>benchmarks</h2>
+      <p style="color: var(--ink-soft); font-size: 0.9rem;">
+        Apple M4 Max, Criterion 4-run median, rustc 1.100.0 (allocate &rarr; write &rarr; freeze &rarr; drop). Full contention tables and k8s runs in <a href="https://github.com/tempusfrangit/arena-alligator/blob/main/docs/benchmarks.md">docs/benchmarks.md</a>.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>benchmark</th>
+            <th>payload</th>
+            <th class="num">median</th>
+            <th class="num">range</th>
+            <th class="num">throughput</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>fixed_roundtrip</code></td><td>256 B</td><td class="num">58.1 ns</td><td class="num">57.8 .. 58.9 ns</td><td class="num">4.10 GiB/s</td></tr>
+          <tr><td><code>fixed_roundtrip</code></td><td>1024 B</td><td class="num">78.4 ns</td><td class="num">76.9 .. 79.2 ns</td><td class="num">12.17 GiB/s</td></tr>
+          <tr><td><code>fixed_roundtrip</code></td><td>4096 B</td><td class="num">144.3 ns</td><td class="num">138.9 .. 147.2 ns</td><td class="num">26.44 GiB/s</td></tr>
+          <tr><td><code>buddy_roundtrip</code></td><td>1024 B</td><td class="num">1.188 &mu;s</td><td class="num">1.172 .. 1.215 &mu;s</td><td class="num">822.4 MiB/s</td></tr>
+          <tr><td><code>buddy_roundtrip</code></td><td>4096 B</td><td class="num">379.5 ns</td><td class="num">363.8 .. 394.2 ns</td><td class="num">10.05 GiB/s</td></tr>
+          <tr><td><code>buddy_roundtrip</code></td><td>16384 B</td><td class="num">334.5 ns</td><td class="num">327.4 .. 338.1 ns</td><td class="num">45.62 GiB/s</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="features">
+      <h2>features</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>flag</th>
+            <th>default</th>
+            <th>description</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>std</code></td><td>yes</td><td>Standard-library integrations; disable default features for <code>#![no_std]</code> + <code>alloc</code>.</td></tr>
+          <tr><td><code>libc</code></td><td>yes</td><td>Page size detection via <code>sysconf</code> on Unix for <code>PageSize::Auto</code>.</td></tr>
+          <tr><td><code>async-alloc</code></td><td>no</td><td><code>allocate_async()</code> and <code>raw_alloc_async()</code> via tokio (implies <code>std</code>).</td></tr>
+          <tr><td><code>hazmat-raw-access</code></td><td>no</td><td>Direct pointer access via <code>RawRegion</code> and <code>unsafe freeze(range)</code>.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div>alloc.rs &middot; arena-alligator 0.8.0 &middot; MIT</div>
+    <div>
+      <a href="https://docs.rs/arena-alligator">docs.rs</a> &middot;
+      <a href="https://crates.io/crates/arena-alligator">crates.io</a> &middot;
+      <a href="https://github.com/tempusfrangit/arena-alligator">github</a> &middot;
+      <a href="https://github.com/tempusfrangit/arena-alligator/blob/main/llms.txt">llms.txt</a>
+    </div>
+  </footer>
+
+  <script>
+    function copyDep(btn) {
+      navigator.clipboard.writeText(document.getElementById('dep').textContent);
+      btn.textContent = 'copied';
+      setTimeout(() => { btn.textContent = 'copy'; }, 1200);
+    }
+
+    function showTab(id, el) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.code-panel').forEach(p => p.classList.remove('active'));
+      el.classList.add('active');
+      document.getElementById('tab-' + id).classList.add('active');
+    }
+  </script>
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'dark',
+      flowchart: { curve: 'basis', nodeSpacing: 32, rankSpacing: 38, htmlLabels: true },
+      themeVariables: {
+        darkMode: true,
+        background: '#1b1d1b',
+        primaryColor: '#141514',
+        primaryTextColor: '#e8e8e2',
+        primaryBorderColor: '#454a46',
+        lineColor: '#8b918c',
+        edgeLabelBackground: '#1b1d1b',
+        fontFamily: "ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
+        fontSize: '13px'
+      }
+    });
+  </script>
+</body>
+</html>
