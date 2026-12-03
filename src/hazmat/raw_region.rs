@@ -315,6 +315,13 @@ impl RawRegion {
         }
 
         self.owner.record_frozen();
+        if range.start == range.end {
+            // Release (and scrub under InitPolicy::Zero) immediately instead
+            // of pinning the slot or block behind an empty Bytes.
+            drop(self);
+            return Ok(Bytes::new());
+        }
+
         // SAFETY: owner is valid and taken exactly once during freeze.
         let owner = unsafe { ManuallyDrop::take(&mut self.owner) };
         let allocation = self.allocation;
@@ -418,6 +425,9 @@ mod tests {
         let raw = arena.raw_alloc().unwrap();
         let bytes = unsafe { raw.freeze(0..0) }.unwrap();
         assert!(bytes.is_empty());
+        let second = arena.raw_alloc().unwrap();
+        drop(second);
+        drop(bytes);
     }
 
     #[test]
