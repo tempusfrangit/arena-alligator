@@ -156,6 +156,13 @@ impl Buffer {
         }
 
         self.owner.record_frozen();
+        if self.len == 0 {
+            // Release the slot immediately rather than pinning arena capacity
+            // behind an empty Bytes handle.
+            drop(self);
+            return Bytes::new();
+        }
+
         let ptr = self.ptr;
         // SAFETY: owner is valid and taken exactly once during freeze.
         let owner = unsafe { ManuallyDrop::take(&mut self.owner) };
