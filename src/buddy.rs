@@ -141,6 +141,7 @@ impl BuddyArena {
             hint,
             dealloc,
             config: crate::arena::BuildConfig::new_raw_backed(),
+            _mode: core::marker::PhantomData,
         }
     }
 
@@ -374,20 +375,32 @@ impl BuddyArena {
 
 /// Builder for a buddy arena backed by user-provided memory.
 ///
-/// Created via [`BuddyArena::from_raw()`].
+/// Created via [`BuddyArena::from_raw()`] or [`BuddyArena::from_static()`].
 ///
-/// This mirrors the ordinary buddy builder for post-construction policy
-/// knobs, but derives geometry from a caller-owned region plus a
-/// [`BuddyHint`](crate::BuddyHint).
-pub struct RawBackedBuddyArenaBuilder<D: crate::dealloc::Dealloc> {
+/// The `Mode` parameter mirrors [`BuddyArenaBuilder`]:
+///
+/// - [`Standard`](crate::Standard) (default): builds [`BuddyArena`]. Can
+///   transition to [`AutoSpill`](crate::AutoSpill) or
+///   [`HazmatRaw`](crate::HazmatRaw).
+/// - [`AutoSpill`](crate::AutoSpill): builds [`BuddyArena`] with heap
+///   overflow fallback.
+/// - [`HazmatRaw`](crate::HazmatRaw): builds
+///   [`RawBuddyArena`](crate::hazmat::RawBuddyArena) with raw pointer access.
+///   Requires the `hazmat-raw-access` feature. With the `async-alloc` feature
+///   also enabled, `build_async()` returns an
+///   [`AsyncRawBuddyArena`](crate::hazmat::AsyncRawBuddyArena).
+///
+/// Raw-backed builders never prefault caller-provided memory.
+pub struct RawBackedBuddyArenaBuilder<D: crate::dealloc::Dealloc, Mode = crate::arena::Standard> {
     ptr: *mut u8,
     len: usize,
     hint: crate::spec::BuddyHint,
     dealloc: D,
     config: crate::arena::BuildConfig,
+    _mode: core::marker::PhantomData<Mode>,
 }
 
-impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D> {
+impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
     /// Set the initialization policy for allocated buffers.
     ///
     /// [`InitPolicy::Zero`](crate::InitPolicy::Zero) zeroes visible block
@@ -398,19 +411,14 @@ impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D> {
         self
     }
 
-    /// Build the arena from user-provided memory.
-    ///
-    /// [`BuddyHint`](crate::BuddyHint) derives the minimum block size and
-    /// maximum order from the supplied region. Any tail bytes outside the
-    /// final power-of-two buddy geometry are left unused. Raw-backed builders
-    /// cannot enable prefault, so `build()` never writes to or otherwise
-    /// modifies the caller-provided region.
-    pub fn build(self) -> Result<BuddyArena, BuildError> {
+    fn build_raw(
+        self,
+        #[cfg(feature = "async-alloc")] waker: Option<crate::async_alloc::BuddyWakeHandle>,
+    ) -> Result<BuddyArena, BuildError> {
         if self.ptr.is_null() {
             return Err(BuildError::NullPointer);
         }
 
-        let page_size = self.config.page_size.resolve();
         let (min_block_size, max_order) = self.hint.resolve(self.len)?;
 
         let mut free_bitmaps = Vec::with_capacity(max_order + 1);
@@ -436,27 +444,208 @@ impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D> {
             max_order,
             free_bitmaps: free_bitmaps.into_boxed_slice(),
             nonempty_orders: AtomicUsize::new(1usize << max_order),
-            auto_spill: false,
+            auto_spill: self.config.auto_spill,
             cap_capacity: false,
             init_policy: self.config.init_policy,
             metrics: MetricsState::new(total_usable),
             zeroed_bitmap,
             dealloc: crate::dealloc::ErasedDealloc::new(self.dealloc),
             #[cfg(feature = "async-alloc")]
-            wake_handle: None,
+            wake_handle: waker,
             #[cfg(feature = "async-alloc")]
             waiting: AtomicUsize::new(0),
         };
 
-        let arena = BuddyArena {
+        Ok(BuddyArena {
             inner: Arc::new(inner),
-        };
+        })
+    }
 
-        if let Some(ps) = page_size {
-            crate::arena::prefault_region(arena.inner.ptr, total_usable, ps);
+    #[cfg(feature = "async-alloc")]
+    fn build_raw_async_default(
+        self,
+    ) -> Result<
+        (
+            BuddyArena,
+            alloc::sync::Arc<crate::async_alloc::NotifyWaiters>,
+        ),
+        BuildError,
+    > {
+        if self.ptr.is_null() {
+            return Err(BuildError::NullPointer);
         }
+        let (_, max_order) = self.hint.resolve(self.len)?;
+        self.build_raw_async_parts(crate::async_alloc::NotifyWaiters::new(max_order + 1))
+    }
 
-        Ok(arena)
+    #[cfg(feature = "async-alloc")]
+    fn build_raw_async_parts<W>(
+        self,
+        waiters: W,
+    ) -> Result<(BuddyArena, alloc::sync::Arc<W>), BuildError>
+    where
+        W: crate::async_alloc::BuddyWaiter,
+    {
+        let waiters = alloc::sync::Arc::new(waiters);
+        let arena = self.build_raw(Some(crate::async_alloc::BuddyWakeHandle::new(
+            alloc::sync::Arc::clone(&waiters),
+        )))?;
+        Ok((arena, waiters))
+    }
+}
+
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::Standard> {
+    /// Transition to [`AutoSpill`](crate::AutoSpill) mode. Overflow writes
+    /// copy to heap, freeing the buddy block.
+    ///
+    /// Mutually exclusive with
+    /// [`hazmat_raw_access()`](Self::hazmat_raw_access) at compile time.
+    pub fn auto_spill(self) -> RawBackedBuddyArenaBuilder<D, crate::arena::AutoSpill> {
+        RawBackedBuddyArenaBuilder {
+            ptr: self.ptr,
+            len: self.len,
+            hint: self.hint,
+            dealloc: self.dealloc,
+            config: crate::arena::BuildConfig {
+                auto_spill: true,
+                ..self.config
+            },
+            _mode: core::marker::PhantomData,
+        }
+    }
+
+    /// Build the arena from user-provided memory.
+    ///
+    /// [`BuddyHint`](crate::BuddyHint) derives the minimum block size and
+    /// maximum order from the supplied region. Any tail bytes outside the
+    /// final power-of-two buddy geometry are left unused. Raw-backed builders
+    /// cannot enable prefault, so `build()` never writes to or otherwise
+    /// modifies the caller-provided region.
+    pub fn build(self) -> Result<BuddyArena, BuildError> {
+        self.build_raw(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+    }
+}
+
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::AutoSpill> {
+    /// Build the arena from user-provided memory with auto-spill enabled.
+    pub fn build(self) -> Result<BuddyArena, BuildError> {
+        self.build_raw(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+    }
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::Standard> {
+    /// Transition to [`HazmatRaw`](crate::HazmatRaw) mode.
+    ///
+    /// Mutually exclusive with [`auto_spill()`](Self::auto_spill) at compile
+    /// time.
+    ///
+    /// ```compile_fail
+    /// use core::num::NonZeroUsize;
+    /// use arena_alligator::{BuddyArena, BuddyHint};
+    ///
+    /// static mut BLOCK: [u8; 4096] = [0; 4096];
+    /// #[allow(static_mut_refs)]
+    /// let _ = BuddyArena::from_static(unsafe { &mut BLOCK }, BuddyHint::min_alloc(NonZeroUsize::new(512).unwrap()))
+    ///     .auto_spill()
+    ///     .hazmat_raw_access();
+    /// ```
+    pub fn hazmat_raw_access(self) -> RawBackedBuddyArenaBuilder<D, crate::arena::HazmatRaw> {
+        RawBackedBuddyArenaBuilder {
+            ptr: self.ptr,
+            len: self.len,
+            hint: self.hint,
+            dealloc: self.dealloc,
+            config: self.config,
+            _mode: core::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::HazmatRaw> {
+    /// Build a raw-access buddy arena from user-provided memory.
+    pub fn build(self) -> Result<crate::hazmat::RawBuddyArena, BuildError> {
+        self.build_raw(
+            #[cfg(feature = "async-alloc")]
+            None,
+        )
+        .map(crate::hazmat::RawBuddyArena)
+    }
+}
+
+#[cfg(feature = "async-alloc")]
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::Standard> {
+    /// Build an async-capable buddy arena using the default per-order notify waiter.
+    pub fn build_async(self) -> Result<crate::async_alloc::AsyncBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_raw_async_default()?;
+        Ok(crate::async_alloc::AsyncBuddyArena::new(arena, waiters))
+    }
+
+    /// Build an async-capable buddy arena with a custom waiter policy.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::async_alloc::AsyncBuddyArena<W>, BuildError>
+    where
+        W: crate::async_alloc::BuddyWaiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::async_alloc::AsyncBuddyArena::new(arena, waiters))
+    }
+}
+
+#[cfg(feature = "async-alloc")]
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::AutoSpill> {
+    /// Build an async-capable buddy arena with auto-spill enabled.
+    pub fn build_async(self) -> Result<crate::async_alloc::AsyncBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_raw_async_default()?;
+        Ok(crate::async_alloc::AsyncBuddyArena::new(arena, waiters))
+    }
+
+    /// Build an async-capable buddy arena with auto-spill and a custom waiter policy.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::async_alloc::AsyncBuddyArena<W>, BuildError>
+    where
+        W: crate::async_alloc::BuddyWaiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::async_alloc::AsyncBuddyArena::new(arena, waiters))
+    }
+}
+
+#[cfg(all(feature = "hazmat-raw-access", feature = "async-alloc"))]
+impl<D: crate::dealloc::Dealloc> RawBackedBuddyArenaBuilder<D, crate::arena::HazmatRaw> {
+    /// Build an async raw buddy arena with the default waiter.
+    pub fn build_async(self) -> Result<crate::hazmat::AsyncRawBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_raw_async_default()?;
+        Ok(crate::hazmat::AsyncRawBuddyArena::new(
+            crate::hazmat::RawBuddyArena(arena),
+            waiters,
+        ))
+    }
+
+    /// Build an async raw buddy arena with a caller-supplied waiter.
+    pub fn build_async_with<W>(
+        self,
+        waiters: W,
+    ) -> Result<crate::hazmat::AsyncRawBuddyArena<W>, BuildError>
+    where
+        W: crate::async_alloc::BuddyWaiter,
+    {
+        let (arena, waiters) = self.build_raw_async_parts(waiters)?;
+        Ok(crate::hazmat::AsyncRawBuddyArena::new(
+            crate::hazmat::RawBuddyArena(arena),
+            waiters,
+        ))
     }
 }
 

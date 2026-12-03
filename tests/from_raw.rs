@@ -598,3 +598,205 @@ fn buddy_from_static_build_preserves_contents() {
         0x5A
     ));
 }
+
+#[test]
+fn fixed_from_raw_auto_spill() {
+    let (ptr, len, layout) = heap_block(128, 8);
+    let arena = unsafe {
+        FixedArena::from_raw(
+            ptr,
+            len,
+            SlotSpec::Count(NonZeroUsize::new(2).unwrap()),
+            HeapDealloc::new(layout),
+        )
+    }
+    .auto_spill()
+    .build()
+    .unwrap();
+
+    let mut buf = arena.allocate().unwrap();
+    buf.put_slice(&[0xAB; 256]);
+    assert!(buf.is_spilled());
+    let bytes = buf.freeze();
+    assert_eq!(bytes.len(), 256);
+    assert!(bytes.iter().all(|&b| b == 0xAB));
+}
+
+#[test]
+fn buddy_from_raw_auto_spill() {
+    let (ptr, len, layout) = heap_block(1024, 8);
+    let arena = unsafe {
+        BuddyArena::from_raw(
+            ptr,
+            len,
+            BuddyHint::min_alloc(NonZeroUsize::new(256).unwrap()),
+            HeapDealloc::new(layout),
+        )
+    }
+    .auto_spill()
+    .build()
+    .unwrap();
+
+    let mut buf = arena.allocate(NonZeroUsize::new(256).unwrap()).unwrap();
+    buf.put_slice(&[0xCD; 512]);
+    assert!(buf.is_spilled());
+    let bytes = buf.freeze();
+    assert_eq!(bytes.len(), 512);
+    assert!(bytes.iter().all(|&b| b == 0xCD));
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+#[test]
+fn fixed_from_raw_hazmat() {
+    let (ptr, len, layout) = heap_block(256, 8);
+    let arena = unsafe {
+        FixedArena::from_raw(
+            ptr,
+            len,
+            SlotSpec::Count(NonZeroUsize::new(2).unwrap()),
+            HeapDealloc::new(layout),
+        )
+    }
+    .hazmat_raw_access()
+    .build()
+    .unwrap();
+
+    let mut raw = arena.raw_alloc().unwrap();
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"raw fixed".as_ptr(), raw.as_mut_ptr(), 9);
+    }
+    let bytes = unsafe { raw.freeze(0..9) }.unwrap();
+    assert_eq!(&bytes[..], b"raw fixed");
+}
+
+#[cfg(feature = "hazmat-raw-access")]
+#[test]
+fn buddy_from_raw_hazmat() {
+    let (ptr, len, layout) = heap_block(2048, 8);
+    let arena = unsafe {
+        BuddyArena::from_raw(
+            ptr,
+            len,
+            BuddyHint::min_alloc(NonZeroUsize::new(256).unwrap()),
+            HeapDealloc::new(layout),
+        )
+    }
+    .hazmat_raw_access()
+    .build()
+    .unwrap();
+
+    let mut raw = arena.raw_alloc(NonZeroUsize::new(256).unwrap()).unwrap();
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"raw buddy".as_ptr(), raw.as_mut_ptr(), 9);
+    }
+    let bytes = unsafe { raw.freeze(0..9) }.unwrap();
+    assert_eq!(&bytes[..], b"raw buddy");
+}
+
+#[cfg(feature = "async-alloc")]
+#[tokio::test]
+async fn fixed_from_raw_async() {
+    let (ptr, len, layout) = heap_block(128, 8);
+    let arena = Arc::new(
+        unsafe {
+            FixedArena::from_raw(
+                ptr,
+                len,
+                SlotSpec::Count(NonZeroUsize::new(1).unwrap()),
+                HeapDealloc::new(layout),
+            )
+        }
+        .build_async()
+        .unwrap(),
+    );
+
+    let first = arena.allocate().unwrap();
+    let arena2 = Arc::clone(&arena);
+    let waiter = tokio::spawn(async move {
+        let mut buf = arena2.allocate_async().await;
+        buf.put_slice(b"woken");
+        buf.freeze()
+    });
+    tokio::task::yield_now().await;
+    drop(first);
+
+    let bytes = waiter.await.unwrap();
+    assert_eq!(&bytes[..], b"woken");
+}
+
+#[cfg(feature = "async-alloc")]
+#[tokio::test]
+async fn buddy_from_raw_async() {
+    let (ptr, len, layout) = heap_block(1024, 8);
+    let arena = Arc::new(
+        unsafe {
+            BuddyArena::from_raw(
+                ptr,
+                len,
+                BuddyHint::min_alloc(NonZeroUsize::new(512).unwrap()),
+                HeapDealloc::new(layout),
+            )
+        }
+        .build_async()
+        .unwrap(),
+    );
+
+    let first = arena.allocate(NonZeroUsize::new(1024).unwrap()).unwrap();
+    let arena2 = Arc::clone(&arena);
+    let waiter = tokio::spawn(async move {
+        let mut buf = arena2
+            .allocate_async(NonZeroUsize::new(512).unwrap())
+            .await
+            .unwrap();
+        buf.put_slice(b"buddy woken");
+        buf.freeze()
+    });
+    tokio::task::yield_now().await;
+    drop(first);
+
+    let bytes = waiter.await.unwrap();
+    assert_eq!(&bytes[..], b"buddy woken");
+}
+
+#[cfg(all(feature = "hazmat-raw-access", feature = "async-alloc"))]
+#[tokio::test]
+async fn fixed_and_buddy_from_raw_hazmat_async() {
+    let (ptr, len, layout) = heap_block(128, 8);
+    let fixed = unsafe {
+        FixedArena::from_raw(
+            ptr,
+            len,
+            SlotSpec::Count(NonZeroUsize::new(1).unwrap()),
+            HeapDealloc::new(layout),
+        )
+    }
+    .hazmat_raw_access()
+    .build_async()
+    .unwrap();
+
+    let mut raw = fixed.raw_alloc_async().await;
+    unsafe { core::ptr::copy_nonoverlapping(b"ok".as_ptr(), raw.as_mut_ptr(), 2) };
+    let bytes = unsafe { raw.freeze(0..2) }.unwrap();
+    assert_eq!(&bytes[..], b"ok");
+
+    let (bptr, blen, blayout) = heap_block(1024, 8);
+    let buddy = unsafe {
+        BuddyArena::from_raw(
+            bptr,
+            blen,
+            BuddyHint::min_alloc(NonZeroUsize::new(256).unwrap()),
+            HeapDealloc::new(blayout),
+        )
+    }
+    .hazmat_raw_access()
+    .build_async()
+    .unwrap();
+
+    let mut braw = buddy
+        .raw_alloc_async(NonZeroUsize::new(256).unwrap())
+        .await
+        .unwrap();
+    unsafe { core::ptr::copy_nonoverlapping(b"ok".as_ptr(), braw.as_mut_ptr(), 2) };
+    let bbytes = unsafe { braw.freeze(0..2) }.unwrap();
+    assert_eq!(&bbytes[..], b"ok");
+}
