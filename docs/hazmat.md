@@ -20,6 +20,8 @@ clone or slice drops.
 
 - `freeze(range)` is `unsafe` because the crate cannot verify that every byte in
   `range` was initialized before freezing
+- the bytes in `range` must not change after `freeze(range)`: a write through a
+  pointer taken before the call is undefined behavior
 - `freeze(range)` validates against visible capacity, not allocator slack
 - `Bytes` clones and slices retain arena backing just like the normal freeze
   path
