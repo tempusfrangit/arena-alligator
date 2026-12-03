@@ -177,9 +177,9 @@ impl Buffer {
     }
 
     fn do_spill(&mut self) {
-        tracing::warn!(capacity = self.capacity, "arena buffer spilled to heap");
+        tracing::debug!(capacity = self.capacity, "arena buffer spilled to heap");
 
-        let mut buffer = BytesMut::with_capacity(self.len * 2);
+        let mut buffer = BytesMut::with_capacity(self.len.saturating_mul(2));
         // SAFETY: ptr + offset is valid for self.len bytes (written data).
         let src = unsafe { core::slice::from_raw_parts(self.ptr.add(self.offset), self.len) };
         buffer.extend_from_slice(src);
