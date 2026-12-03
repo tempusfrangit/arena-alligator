@@ -93,6 +93,29 @@ mod tests {
         let bytes = buf.freeze();
         assert_eq!(bytes.len(), 0);
         assert!(bytes.is_empty());
+        // Empty freeze must release the slot while `bytes` is still alive.
+        let second = arena.allocate().unwrap();
+        drop(second);
+        drop(bytes);
+    }
+
+    #[test]
+    fn buddy_freeze_empty_buffer_releases_block() {
+        let arena = BuddyArena::builder(
+            BuddyGeometry::exact(
+                NonZeroUsize::new(512).unwrap(),
+                NonZeroUsize::new(512).unwrap(),
+            )
+            .unwrap(),
+        )
+        .build()
+        .unwrap();
+        let buf = arena.allocate(NonZeroUsize::new(512).unwrap()).unwrap();
+        let bytes = buf.freeze();
+        assert!(bytes.is_empty());
+        let second = arena.allocate(NonZeroUsize::new(512).unwrap()).unwrap();
+        drop(second);
+        drop(bytes);
     }
 
     #[test]
