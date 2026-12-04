@@ -96,6 +96,9 @@ impl ElasticPolicy {
     }
 
     /// Set the quiesce threshold in basis points (`0..=expand_threshold_bps`).
+    ///
+    /// A value of `0` disables automatic quiescing (rings expand up to
+    /// `max_rings` and remain `Allocating` for the lifetime of the arena).
     pub const fn quiesce_threshold_bps(mut self, bps: u16) -> Self {
         self.quiesce_threshold_bps = bps;
         self

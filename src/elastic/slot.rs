@@ -7,12 +7,13 @@
 //! Fast-path allocators increment the entrant count while the state is
 //! `Allocating`, read `&RingArc<R>` with zero locks and zero `Arc` refcount
 //! traffic on a miss, and decrement the entrant count on exit. Mutating
-//! transitions are serialized by the owning controller's transition lock and
-//! wait for `entrants == 0` after switching out of `Allocating` before touching
-//! `SlotStorage`, preserving Rust aliasing rules under both Miri and Loom.
+//! transitions require a [`TransitionGuard`] witness proving the controller's
+//! transition lock is held, and wait for `entrants == 0` after switching out
+//! of `Allocating` before touching `SlotStorage`, preserving Rust aliasing
+//! rules under both Miri and Loom.
 
 use crate::bitmap::CacheAligned;
-use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use crate::sync::cell::UnsafeCell;
 use crate::sync::hint;
 use crate::sync::ring_ref::{self, RingArc, RingWeak};
@@ -24,6 +25,39 @@ const STATE_QUIESCING: usize = 3;
 
 const STATE_MASK: usize = 0b11;
 const ENTRANT_UNIT: usize = 1 << 2;
+
+/// Witness token proving the controller's short metadata-only TTAS spinlock is
+/// held. Never held across provisioning callbacks or ring `Drop` (`Dealloc`).
+pub(crate) struct TransitionGuard<'a> {
+    lock: &'a AtomicBool,
+}
+
+impl<'a> TransitionGuard<'a> {
+    #[inline]
+    pub(crate) fn acquire(lock: &'a AtomicBool) -> Self {
+        loop {
+            // Test-and-test-and-set: spin on shared Relaxed loads before
+            // attempting an exclusive CAS write.
+            while lock.load(Ordering::Relaxed) {
+                hint::spin_loop();
+            }
+            if lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self { lock };
+            }
+            hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for TransitionGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.store(false, Ordering::Release);
+    }
+}
 
 /// Lifecycle state of one elastic ring slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +101,7 @@ pub(crate) struct RingSlot<R> {
 // SAFETY: `SlotStorage<R>` is only accessed concurrently as shared `&RingArc<R>`
 // by `SlotEntrant` holders while `state & STATE_MASK == STATE_ALLOCATING` and
 // `entrants > 0`, and mutably only when no entrant exists and the controller's
-// transition lock is held.
+// `TransitionGuard` is held.
 unsafe impl<R: Send + Sync> Send for RingSlot<R> {}
 unsafe impl<R: Send + Sync> Sync for RingSlot<R> {}
 
@@ -121,28 +155,32 @@ impl<R> RingSlot<R> {
     }
 
     /// Claim this slot for single-flight provisioning from `Empty`.
-    ///
-    /// Caller must hold the controller transition lock.
-    pub(crate) fn begin_provisioning_from_empty(&self) {
+    pub(crate) fn begin_provisioning_from_empty(&self, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        debug_assert_eq!(prev, STATE_EMPTY);
+        assert_eq!(
+            prev, STATE_EMPTY,
+            "slot must be Empty to begin provisioning"
+        );
         self.state.0.store(STATE_PROVISIONING, Ordering::Release);
     }
 
     /// Attempt to re-open a `Quiescing` slot via `Weak::upgrade()`.
     ///
     /// - If the draining ring is still alive, transitions `Quiescing ->
-    ///   Allocating`, returns `Ok(arc)` (a clone of the re-opened ring so the
-    ///   caller can update its flags/metrics).
-    /// - If the draining ring already dropped, clears the dead `Weak`,
-    ///   transitions `Quiescing -> Provisioning`, and returns `Err(())`.
-    ///
-    /// Caller must hold the controller transition lock.
-    pub(crate) fn reopen_or_begin_provisioning(&self) -> Result<RingArc<R>, ()> {
+    ///   Allocating` and returns `Ok(arc)`.
+    /// - If the draining ring already dropped, issues an `Acquire` fence to
+    ///   synchronize with the dead generation's final `RingArc::drop`
+    ///   `Release` before the slot's `RingLiveCounter` is reused, clears the
+    ///   dead `Weak`, transitions `Quiescing -> Provisioning`, and returns
+    ///   `Err(())`.
+    pub(crate) fn reopen_or_begin_provisioning(
+        &self,
+        _guard: &TransitionGuard<'_>,
+    ) -> Result<RingArc<R>, ()> {
         let prev = self.state.0.load(Ordering::Acquire);
-        debug_assert_eq!(prev, STATE_QUIESCING);
+        assert_eq!(prev, STATE_QUIESCING, "slot must be Quiescing to reopen");
 
-        // SAFETY: Transition lock is held and state is QUIESCING with 0
+        // SAFETY: `TransitionGuard` is held and state is QUIESCING with 0
         // entrants (guaranteed by `quiesce()` waiting for entrants == 0).
         let upgraded = self.storage.with_mut(|ptr| unsafe {
             let storage = &mut *ptr;
@@ -157,6 +195,12 @@ impl<R> RingSlot<R> {
                     Ok(cloned)
                 }
                 None => {
+                    // `Weak::upgrade()` returns `None` on a Relaxed load of
+                    // `strong == 0`. Establish happens-after with the final
+                    // `RingArc::drop`'s Release `fetch_sub(1)` so all live
+                    // counter decrements of the dead ring generation are
+                    // visible before this slot's `RingLiveCounter` is reused.
+                    fence(Ordering::Acquire);
                     *storage = SlotStorage::Empty;
                     Err(())
                 }
@@ -179,13 +223,14 @@ impl<R> RingSlot<R> {
 
     /// Install a freshly provisioned ring into a `Provisioning` slot and open
     /// it for allocations.
-    ///
-    /// Caller must hold the controller transition lock.
-    pub(crate) fn finish_provisioning(&self, ring: RingArc<R>) {
+    pub(crate) fn finish_provisioning(&self, ring: RingArc<R>, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        debug_assert_eq!(prev, STATE_PROVISIONING);
+        assert_eq!(
+            prev, STATE_PROVISIONING,
+            "slot must be Provisioning to finish provisioning"
+        );
 
-        // SAFETY: Transition lock is held and state is PROVISIONING with 0
+        // SAFETY: `TransitionGuard` is held and state is PROVISIONING with 0
         // entrants; no reader can observe `storage`.
         self.storage.with_mut(|ptr| unsafe {
             *ptr = SlotStorage::Allocating(ring);
@@ -195,13 +240,14 @@ impl<R> RingSlot<R> {
     }
 
     /// Revert a failed or aborted `Provisioning` slot back to `Empty`.
-    ///
-    /// Caller must hold the controller transition lock.
-    pub(crate) fn abort_provisioning(&self) {
+    pub(crate) fn abort_provisioning(&self, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        debug_assert_eq!(prev, STATE_PROVISIONING);
+        assert_eq!(
+            prev, STATE_PROVISIONING,
+            "slot must be Provisioning to abort"
+        );
 
-        // SAFETY: Transition lock is held and state is PROVISIONING with 0
+        // SAFETY: `TransitionGuard` is held and state is PROVISIONING with 0
         // entrants.
         self.storage.with_mut(|ptr| unsafe {
             *ptr = SlotStorage::Empty;
@@ -214,15 +260,18 @@ impl<R> RingSlot<R> {
     /// `RingWeak<R>`.
     ///
     /// Returns the controller's strong `RingArc<R>` so the caller can drop it
-    /// **outside** the controller transition lock (avoiding holding the lock
-    /// across `Dealloc` or drop callbacks).
+    /// **outside** `TransitionGuard` (avoiding holding the lock across
+    /// `Dealloc` or drop callbacks).
     ///
-    /// Caller must hold the controller transition lock and must NOT hold a
-    /// [`SlotEntrant`] on this slot.
-    pub(crate) fn quiesce(&self) -> RingArc<R> {
+    /// Caller must NOT hold a [`SlotEntrant`] on this slot.
+    pub(crate) fn quiesce(&self, _guard: &TransitionGuard<'_>) -> RingArc<R> {
         let mut cur = self.state.0.load(Ordering::Relaxed);
         loop {
-            debug_assert_eq!(cur & STATE_MASK, STATE_ALLOCATING);
+            assert_eq!(
+                cur & STATE_MASK,
+                STATE_ALLOCATING,
+                "slot must be Allocating to quiesce"
+            );
             let next = (cur & !STATE_MASK) | STATE_QUIESCING;
             match self
                 .state
@@ -241,8 +290,8 @@ impl<R> RingSlot<R> {
         }
 
         // SAFETY: State is QUIESCING (blocking new entrants), all prior
-        // entrants have exited with Release-Acquire synchronization, and the
-        // controller transition lock serializes all mutators.
+        // entrants have exited with Release-Acquire synchronization, and
+        // `TransitionGuard` serializes all mutators.
         self.storage.with_mut(|ptr| unsafe {
             let storage = &mut *ptr;
             let old = core::mem::replace(storage, SlotStorage::Empty);
@@ -258,6 +307,11 @@ impl<R> RingSlot<R> {
 
 /// Active fast-path guard pinning a `RingSlot` in `Allocating` while an
 /// allocation probes its backing ring.
+///
+/// Callers should keep critical sections inside `with_ring` minimal (e.g.,
+/// bitmap claim + `RingArc::clone`, performing cold `InitPolicy::Zero`
+/// scrubbing after releasing the guard) so `quiesce()` never spins across slow
+/// work.
 pub(crate) struct SlotEntrant<'a, R> {
     slot: &'a RingSlot<R>,
 }

@@ -6,8 +6,8 @@ use alloc::vec;
 use loom::thread;
 
 use crate::elastic::{
-    ElasticPolicy, ElasticRing, ExpandOutcome, ManagedRing, RingController, RingLiveCounter,
-    RingState,
+    ElasticPolicy, ElasticRing, ExpandOutcome, ExpandReason, ManagedRing, RingController,
+    RingLiveCounter, RingState,
 };
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -73,23 +73,22 @@ fn new_ctrl(caps: &[usize]) -> (Arc<RingController<ModelRing>>, Arc<AtomicUsize>
 }
 
 /// Race: `Quiescing -> Allocating` (`Weak::upgrade()` reopen) vs. last live
-/// allocation dropping the draining ring via RAII.
+/// allocation dropping the draining ring via RAII (including `slot_live`
+/// visibility after `Weak::upgrade() -> None` + `fence(Acquire)`).
 #[test]
 fn loom_reopen_vs_last_drop_race() {
     loom::model(|| {
         let (ctrl, drops) = new_ctrl(&[10, 10]);
 
-        // Open ring 1 and obtain a single pin on ring 1.
         assert_eq!(
-            ctrl.try_expand::<()>(true, |_, live| {
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&drops)))
             }),
             ExpandOutcome::Expanded(1)
         );
-        // Probe until we grab a pin on ring 1.
-        let mut pin1 = None;
-        for _ in 0..4 {
-            let candidate = ctrl.probe_alloc(|m| {
+
+        let pin1 = ctrl
+            .probe_alloc(|m| {
                 if m.slot_idx() == 1 {
                     m.ring().live.add(1);
                     Some(Pin {
@@ -99,15 +98,9 @@ fn loom_reopen_vs_last_drop_race() {
                 } else {
                     None
                 }
-            });
-            if candidate.is_some() {
-                pin1 = candidate;
-                break;
-            }
-        }
-        let pin1 = pin1.expect("pin on ring 1");
+            })
+            .expect("pin on ring 1");
 
-        // Quiesce ring 1 while `pin1` keeps it alive (`total_live = 1 < 75% of 10`).
         assert_eq!(ctrl.maybe_quiesce(), 1);
         assert_eq!(ctrl.slot_state(1), RingState::Quiescing);
 
@@ -121,8 +114,11 @@ fn loom_reopen_vs_last_drop_race() {
         });
 
         let t2 = thread::spawn(move || {
-            ctrl_t.try_expand::<()>(true, |_, live| {
+            ctrl_t.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 prov_t.fetch_add(1, Ordering::Relaxed);
+                // After `Weak::upgrade() -> None` + Acquire fence, the dead
+                // generation's `live.sub(1)` MUST be visible here (`live == 0`).
+                assert_eq!(live.load(), 0);
                 Ok(ModelRing::new(10, live, Arc::clone(&drops_t)))
             })
         });
@@ -155,16 +151,16 @@ fn loom_reopen_vs_last_drop_race() {
     });
 }
 
-/// Race: fast-path `SlotEntrant` (`probe_alloc`) reading `&RingArc` vs.
-/// `maybe_quiesce()` downgrading `Allocating -> Quiescing` and dropping the
-/// controller's strong `RingArc`.
+/// Race: fast-path `SlotEntrant` entering **slot 1** (`probe_alloc` skipping
+/// slot 0) vs. `maybe_quiesce()` downgrading slot 1 `Allocating -> Quiescing`
+/// and dropping the controller's strong `RingArc`.
 #[test]
 fn loom_entrant_vs_quiesce_downgrade() {
     loom::model(|| {
         let (ctrl, drops) = new_ctrl(&[10, 10]);
 
         assert_eq!(
-            ctrl.try_expand::<()>(true, |_, live| {
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&drops)))
             }),
             ExpandOutcome::Expanded(1)
@@ -174,13 +170,22 @@ fn loom_entrant_vs_quiesce_downgrade() {
         let ctrl_quiesce = Arc::clone(&ctrl);
 
         let t1 = thread::spawn(move || {
-            let pin = ctrl_probe.probe_alloc(|m| {
-                m.ring().live.add(1);
-                Some(Pin {
-                    ring: m.clone(),
-                    units: 1,
+            // Return `None` for slot 0 so `t1` ALWAYS enters slot 1 when
+            // `alloc_top == 1`, directly racing `SlotEntrant` against
+            // `slots[1].quiesce()`.
+            let pin = ctrl_probe
+                .probe_alloc(|m| {
+                    if m.slot_idx() == 1 {
+                        m.ring().live.add(1);
+                        Some(Pin {
+                            ring: m.clone(),
+                            units: 1,
+                        })
+                    } else {
+                        None
+                    }
                 })
-            });
+                .ok();
             drop(pin);
         });
 
@@ -200,18 +205,21 @@ fn loom_entrant_vs_quiesce_downgrade() {
     });
 }
 
-/// Race: concurrent expansion stampede (`Empty -> Provisioning` single-flight).
+/// Race: concurrent N-thread expansion stampede (`FullAt { observed_top: 0 }`)
+/// with `max_rings == 3`. Verifies single-flight provisioning AND that the
+/// losing thread gets `AlreadyProvisioning` or `AlreadyExpanded` without
+/// over-expanding into slot 2.
 #[test]
 fn loom_expansion_stampede_single_flight() {
     loom::model(|| {
-        let (ctrl, drops) = new_ctrl(&[10, 10]);
+        let (ctrl, drops) = new_ctrl(&[10, 10, 10]);
         let provision_calls = Arc::new(AtomicUsize::new(0));
 
         let c1 = Arc::clone(&ctrl);
         let d1 = Arc::clone(&drops);
         let p1 = Arc::clone(&provision_calls);
         let t1 = thread::spawn(move || {
-            c1.try_expand::<()>(true, |_, live| {
+            c1.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 p1.fetch_add(1, Ordering::Relaxed);
                 Ok(ModelRing::new(10, live, Arc::clone(&d1)))
             })
@@ -221,7 +229,7 @@ fn loom_expansion_stampede_single_flight() {
         let d2 = Arc::clone(&drops);
         let p2 = Arc::clone(&provision_calls);
         let t2 = thread::spawn(move || {
-            c2.try_expand::<()>(true, |_, live| {
+            c2.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 p2.fetch_add(1, Ordering::Relaxed);
                 Ok(ModelRing::new(10, live, Arc::clone(&d2)))
             })
@@ -232,27 +240,108 @@ fn loom_expansion_stampede_single_flight() {
 
         assert_eq!(provision_calls.load(Ordering::Relaxed), 1);
         assert_eq!(ctrl.alloc_top(), 1);
+        assert_eq!(ctrl.slot_state(2), RingState::Empty);
         assert_eq!(ctrl.metrics().expansions, 1);
 
         let outcomes = vec![r1, r2];
         assert!(outcomes.contains(&ExpandOutcome::Expanded(1)));
         assert!(
             outcomes.contains(&ExpandOutcome::AlreadyProvisioning)
-                || outcomes.contains(&ExpandOutcome::AtCapacity)
+                || outcomes.contains(&ExpandOutcome::AlreadyExpanded)
         );
+    });
+}
+
+/// Race: `finish_provisioning` publishing slot 1 vs. concurrent `probe_alloc`
+/// reading `alloc_top` and entering slot 1. Verifies Release-Acquire visibility
+/// of `SlotStorage::Allocating` under Loom's `UnsafeCell`.
+#[test]
+fn loom_finish_provisioning_vs_probe_alloc() {
+    loom::model(|| {
+        let (ctrl, drops) = new_ctrl(&[10, 10]);
+
+        let c1 = Arc::clone(&ctrl);
+        let d1 = Arc::clone(&drops);
+        let t1 = thread::spawn(move || {
+            c1.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                Ok(ModelRing::new(10, live, Arc::clone(&d1)))
+            })
+        });
+
+        let c2 = Arc::clone(&ctrl);
+        let t2 = thread::spawn(move || {
+            let pin = c2
+                .probe_alloc(|m| {
+                    if m.slot_idx() == 1 {
+                        m.ring().live.add(1);
+                        Some(Pin {
+                            ring: m.clone(),
+                            units: 1,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .ok();
+            drop(pin);
+        });
+
+        assert_eq!(t1.join().unwrap(), ExpandOutcome::Expanded(1));
+        t2.join().unwrap();
+        assert_eq!(ctrl.alloc_top(), 1);
+        assert_eq!(ctrl.total_live(), 0);
+    });
+}
+
+/// Race: provisioning failure (`abort_provisioning`) racing a second thread's
+/// `try_expand`. Slot must never wedge in `Provisioning`.
+#[test]
+fn loom_provision_failure_vs_concurrent_expand() {
+    loom::model(|| {
+        let (ctrl, drops) = new_ctrl(&[10, 10]);
+
+        let c1 = Arc::clone(&ctrl);
+        let t1 = thread::spawn(move || {
+            c1.try_expand(ExpandReason::FullAt { observed_top: 0 }, |_, _| Err("oom"))
+        });
+
+        let c2 = Arc::clone(&ctrl);
+        let d2 = Arc::clone(&drops);
+        let t2 = thread::spawn(move || {
+            c2.try_expand::<&'static str>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                Ok(ModelRing::new(10, live, Arc::clone(&d2)))
+            })
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+
+        match (r1, r2) {
+            (ExpandOutcome::ProvisionFailed("oom"), ExpandOutcome::AlreadyProvisioning) => {
+                assert_eq!(ctrl.alloc_top(), 0);
+                assert_eq!(ctrl.slot_state(1), RingState::Empty);
+            }
+            (ExpandOutcome::ProvisionFailed("oom"), ExpandOutcome::Expanded(1))
+            | (ExpandOutcome::AlreadyProvisioning, ExpandOutcome::Expanded(1))
+            | (ExpandOutcome::AlreadyExpanded, ExpandOutcome::Expanded(1)) => {
+                assert_eq!(ctrl.alloc_top(), 1);
+                assert_eq!(ctrl.slot_state(1), RingState::Allocating);
+            }
+            other => panic!("unexpected outcome pair: {other:?}"),
+        }
     });
 }
 
 /// Race: provisioning slot 2 while a concurrent `maybe_quiesce()` attempts to
 /// quiesce slot 1. Stack Invariant 2 (`0..=alloc_top` contiguous `Allocating`)
-/// must hold in every interleaving.
+/// must hold in every interleaving, and `maybe_quiesce()` is strictly bounded.
 #[test]
 fn loom_provisioning_vs_quiesce_preserves_prefix() {
     loom::model(|| {
         let (ctrl, drops) = new_ctrl(&[10, 10, 10]);
 
         assert_eq!(
-            ctrl.try_expand::<()>(true, |_, live| {
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&drops)))
             }),
             ExpandOutcome::Expanded(1)
@@ -261,9 +350,7 @@ fn loom_provisioning_vs_quiesce_preserves_prefix() {
         let c_exp = Arc::clone(&ctrl);
         let d_exp = Arc::clone(&drops);
         let t_expand = thread::spawn(move || {
-            c_exp.try_expand::<()>(true, |_, live| {
-                // Yield inside the unlocked provisioning callback so the
-                // quiesce thread can race while slot 2 is `Provisioning`.
+            c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
                 thread::yield_now();
                 Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
             })
@@ -273,9 +360,9 @@ fn loom_provisioning_vs_quiesce_preserves_prefix() {
         let t_quiesce = thread::spawn(move || c_qui.maybe_quiesce());
 
         let exp_outcome = t_expand.join().unwrap();
-        let _ = t_quiesce.join().unwrap();
+        let quiesced = t_quiesce.join().unwrap();
+        assert!(quiesced <= 2);
 
-        // Check stack invariants after both threads complete:
         let top = ctrl.alloc_top();
         for i in 0..=top {
             assert_eq!(ctrl.slot_state(i), RingState::Allocating);
@@ -284,8 +371,6 @@ fn loom_provisioning_vs_quiesce_preserves_prefix() {
             assert_ne!(ctrl.slot_state(i), RingState::Allocating);
             assert_ne!(ctrl.slot_state(i), RingState::Provisioning);
         }
-        // Expansion must have opened either slot 1 (fresh or re-opened before
-        // the quiescing thread dropped its `RingArc`) or slot 2.
         assert!(matches!(
             exp_outcome,
             ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1) | ExpandOutcome::Expanded(2)
@@ -305,13 +390,12 @@ fn loom_out_of_order_drain_and_reexpand() {
     loom::model(|| {
         let (ctrl, drops) = new_ctrl(&[10, 10, 10]);
 
-        for _ in 0..2 {
-            let _ = ctrl.try_expand::<()>(true, |_, live| {
+        for top in 0..2 {
+            let _ = ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: top }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&drops)))
             });
         }
 
-        // Grab one pin on ring 1 and one pin on ring 2.
         let mut pin1 = None;
         let mut pin2 = None;
         for _ in 0..10 {
@@ -341,7 +425,6 @@ fn loom_out_of_order_drain_and_reexpand() {
         let pin1 = pin1.expect("pin on ring 1");
         let pin2 = pin2.expect("pin on ring 2");
 
-        // Cascade-quiesce both ring 2 and ring 1 (`total_live = 2 < 75% of 10`).
         assert_eq!(ctrl.maybe_quiesce(), 2);
         assert_eq!(ctrl.alloc_top(), 0);
         assert_eq!(ctrl.metrics().quiescing_rings, 2);
@@ -349,17 +432,15 @@ fn loom_out_of_order_drain_and_reexpand() {
         let c_exp = Arc::clone(&ctrl);
         let d_exp = Arc::clone(&drops);
 
-        // Thread 1 drains ring 1 (out of order while ring 2 stays pinned).
         let t1 = thread::spawn(move || {
             drop(pin1);
         });
 
-        // Thread 2 re-expands slot 1, then slot 2.
         let t2 = thread::spawn(move || {
-            let o1 = c_exp.try_expand::<()>(true, |_, live| {
+            let o1 = c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
             });
-            let o2 = c_exp.try_expand::<()>(true, |_, live| {
+            let o2 = c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
                 Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
             });
             (o1, o2)
@@ -368,8 +449,6 @@ fn loom_out_of_order_drain_and_reexpand() {
         t1.join().unwrap();
         let (o1, o2) = t2.join().unwrap();
 
-        // Slot 1 either re-opened or re-provisioned after drain; slot 2 was
-        // pinned the entire time and MUST have re-opened in O(1).
         assert!(matches!(
             o1,
             ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1)

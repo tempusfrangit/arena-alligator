@@ -10,16 +10,16 @@ pub(crate) use std::sync::Mutex;
 
 #[cfg(loom)]
 pub(crate) mod atomic {
-    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
     #[cfg(feature = "async-alloc")]
-    pub(crate) use loom::sync::atomic::{AtomicU8, AtomicU64, fence};
+    pub(crate) use loom::sync::atomic::{AtomicU8, AtomicU64};
 }
 
 #[cfg(not(loom))]
 pub(crate) mod atomic {
-    pub(crate) use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    pub(crate) use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
     #[cfg(feature = "async-alloc")]
-    pub(crate) use core::sync::atomic::{AtomicU8, AtomicU64, fence};
+    pub(crate) use core::sync::atomic::{AtomicU8, AtomicU64};
 }
 
 #[cfg(loom)]
@@ -166,7 +166,8 @@ pub(crate) mod ring_ref {
             let mut cur = self.inner.strong.load(Ordering::Relaxed);
             loop {
                 if cur == 0 {
-                    fence(Ordering::Acquire);
+                    // Match `alloc::sync::Weak::upgrade()`, which returns
+                    // `None` on a Relaxed load of 0 without an Acquire fence.
                     return None;
                 }
                 match self.inner.strong.compare_exchange_weak(

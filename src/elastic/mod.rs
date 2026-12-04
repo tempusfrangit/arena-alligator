@@ -21,5 +21,5 @@ pub use policy::{
 pub use slot::RingState;
 
 pub(crate) use controller::{
-    ElasticRing, ExpandOutcome, ManagedRing, RingController, RingLiveCounter,
+    ElasticRing, ExpandOutcome, ExpandReason, ManagedRing, RingController, RingLiveCounter,
 };

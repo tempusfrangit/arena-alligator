@@ -145,6 +145,10 @@ mod tests {
             BuildError::NullPointer.to_string(),
             "null pointer provided to from_raw"
         );
+        assert_eq!(
+            BuildError::InvalidElasticPolicy.to_string(),
+            "invalid elastic ring policy thresholds"
+        );
     }
 
     #[test]

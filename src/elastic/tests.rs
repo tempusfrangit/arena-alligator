@@ -2,8 +2,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::elastic::{
-    ElasticPolicy, ElasticRing, ExpandOutcome, ManagedRing, PlacementPolicy, RingController,
-    RingLiveCounter, RingState,
+    ElasticPolicy, ElasticRing, ExpandOutcome, ExpandReason, ManagedRing, PlacementPolicy,
+    RingController, RingLiveCounter, RingState,
 };
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +14,7 @@ struct FakeRing {
     capacity: usize,
     live: RingLiveCounter,
     dropped_counter: Arc<AtomicUsize>,
+    on_drop_check: Option<alloc::boxed::Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl FakeRing {
@@ -22,6 +23,21 @@ impl FakeRing {
             capacity,
             live,
             dropped_counter,
+            on_drop_check: None,
+        }
+    }
+
+    fn with_drop_check(
+        capacity: usize,
+        live: RingLiveCounter,
+        dropped_counter: Arc<AtomicUsize>,
+        check: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            capacity,
+            live,
+            dropped_counter,
+            on_drop_check: Some(alloc::boxed::Box::new(check)),
         }
     }
 
@@ -31,8 +47,6 @@ impl FakeRing {
             if cur.saturating_add(units) > self.capacity {
                 return false;
             }
-            // Test-only atomic update via `live.add` when single-threaded or
-            // bounded; for concurrent claims we use a simple CAS loop below.
             self.live.add(units);
             if self.live.load() <= self.capacity {
                 return true;
@@ -55,6 +69,9 @@ impl ElasticRing for FakeRing {
 
 impl Drop for FakeRing {
     fn drop(&mut self) {
+        if let Some(check) = self.on_drop_check.take() {
+            check();
+        }
         self.dropped_counter.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -80,18 +97,24 @@ impl Drop for FakeAlloc {
     }
 }
 
-fn alloc_from(controller: &RingController<FakeRing>, units: usize) -> Option<FakeAlloc> {
-    controller.note_alloc_attempt();
-    controller.probe_alloc(|managed| {
-        if managed.ring().try_claim(units) {
-            Some(FakeAlloc {
-                ring: managed.clone(),
-                units,
-            })
-        } else {
-            None
-        }
-    })
+/// Returns `Ok((alloc, in_backoff))` on hit, or `Err(observed_top)` on miss.
+fn alloc_from(
+    controller: &RingController<FakeRing>,
+    units: usize,
+) -> Result<(FakeAlloc, bool), usize> {
+    let in_backoff = controller.note_alloc_attempt();
+    controller
+        .probe_alloc(|managed| {
+            if managed.ring().try_claim(units) {
+                Some(FakeAlloc {
+                    ring: managed.clone(),
+                    units,
+                })
+            } else {
+                None
+            }
+        })
+        .map(|a| (a, in_backoff))
 }
 
 fn make_controller(
@@ -105,6 +128,34 @@ fn make_controller(
         FakeRing::new(base_cap, live, drops_base)
     });
     (controller, drops)
+}
+
+#[test]
+fn single_ring_max_rings_one_never_expands_or_quiesces() {
+    let policy = ElasticPolicy::new()
+        .expand_backoff_ops(0)
+        .min_ring_hold_ops(0);
+    let (ctrl, drops) = make_controller(&[100], policy);
+
+    let (a, in_backoff) = alloc_from(&ctrl, 100).unwrap();
+    assert!(!in_backoff);
+    assert_eq!(
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, _| {
+            unreachable!()
+        }),
+        ExpandOutcome::AtCapacity
+    );
+    assert!(matches!(alloc_from(&ctrl, 1), Err(0)));
+    assert_eq!(
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, _| {
+            unreachable!()
+        }),
+        ExpandOutcome::AtCapacity
+    );
+    drop(a);
+    assert_eq!(ctrl.maybe_quiesce(), 0);
+    assert_eq!(ctrl.metrics().active_rings, 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -129,6 +180,26 @@ fn base_ring_is_permanent_and_never_quiesces() {
 }
 
 #[test]
+fn quiesce_threshold_zero_disables_automatic_quiescing() {
+    let policy = ElasticPolicy::new()
+        .quiesce_threshold_bps(0)
+        .expand_backoff_ops(0)
+        .min_ring_hold_ops(0);
+    let (ctrl, drops) = make_controller(&[100, 100], policy);
+
+    assert_eq!(
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+            Ok(FakeRing::new(100, live, Arc::clone(&drops)))
+        }),
+        ExpandOutcome::Expanded(1)
+    );
+    // Even with 0 live units, quiesce_threshold_bps == 0 keeps ring 1 open.
+    assert_eq!(ctrl.maybe_quiesce(), 0);
+    assert_eq!(ctrl.alloc_top(), 1);
+    assert_eq!(ctrl.slot_state(1), RingState::Allocating);
+}
+
+#[test]
 fn expand_at_threshold_and_respect_hysteresis_band() {
     let policy = ElasticPolicy::new()
         .expand_threshold_bps(8_000)
@@ -138,37 +209,37 @@ fn expand_at_threshold_and_respect_hysteresis_band() {
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
     // 79% -> below 80% threshold
-    let a = alloc_from(&ctrl, 79).unwrap();
+    let (a, in_backoff) = alloc_from(&ctrl, 79).unwrap();
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, _| unreachable!()),
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, _| {
+            unreachable!()
+        }),
         ExpandOutcome::NotNeeded
     );
 
     // +1 -> 80% -> expands ring 1
-    let b = alloc_from(&ctrl, 1).unwrap();
-    let res = ctrl.try_expand::<()>(false, |_, live| {
+    let (b, in_backoff) = alloc_from(&ctrl, 1).unwrap();
+    let res = ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
         Ok(FakeRing::new(100, live, Arc::clone(&drops)))
     });
     assert_eq!(res, ExpandOutcome::Expanded(1));
     assert_eq!(ctrl.alloc_top(), 1);
     assert_eq!(ctrl.slot_state(1), RingState::Allocating);
 
-    // Drop to 75% (within hysteresis band: 75% is NOT strictly below 75%)
+    // 75% is within hysteresis band (not strictly below 75%)
     drop(b);
-    // Keep 75 live
     drop(a);
-    let c = alloc_from(&ctrl, 75).unwrap();
+    let (c, _) = alloc_from(&ctrl, 75).unwrap();
     assert_eq!(ctrl.maybe_quiesce(), 0);
     assert_eq!(ctrl.alloc_top(), 1);
 
-    // Drop to 74% -> strictly below 75% -> quiesces ring 1
+    // 74% -> strictly below 75% -> quiesces ring 1
     drop(c);
-    let d = alloc_from(&ctrl, 74).unwrap();
+    let (d, _) = alloc_from(&ctrl, 74).unwrap();
     assert_eq!(ctrl.maybe_quiesce(), 1);
     assert_eq!(ctrl.alloc_top(), 0);
     assert_eq!(ctrl.slot_state(1), RingState::Quiescing);
 
-    // If `d` landed on ring 0, ring 1 already had 0 live and dropped immediately.
     drop(d);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(ctrl.metrics().drops, 1);
@@ -185,9 +256,9 @@ fn hold_window_backoff_and_burst_override_prevent_thrash() {
         .min_ring_hold_ops(2);
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
-    let a = alloc_from(&ctrl, 80).unwrap();
+    let (a, in_backoff) = alloc_from(&ctrl, 80).unwrap();
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -205,16 +276,20 @@ fn hold_window_backoff_and_burst_override_prevent_thrash() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 
     // Back to 85%: suppressed by post-drop backoff (alloc attempt #1 of 3).
-    let b = alloc_from(&ctrl, 85).unwrap();
+    let (b, in_backoff) = alloc_from(&ctrl, 85).unwrap();
+    assert!(in_backoff);
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, _| unreachable!()),
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, _| {
+            unreachable!()
+        }),
         ExpandOutcome::NotNeeded
     );
 
-    // Push to 90%: burst override bypasses backoff immediately!
-    let c = alloc_from(&ctrl, 5).unwrap();
+    // Push to 90%: burst override bypasses backoff immediately (attempt #2 of 3).
+    let (c, in_backoff) = alloc_from(&ctrl, 5).unwrap();
+    assert!(in_backoff);
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -226,18 +301,18 @@ fn hold_window_backoff_and_burst_override_prevent_thrash() {
 }
 
 #[test]
-fn backoff_expires_after_configured_alloc_attempts() {
+fn backoff_suppresses_exact_configured_count_including_one() {
     let policy = ElasticPolicy::new()
         .expand_threshold_bps(8_000)
         .quiesce_threshold_bps(7_500)
         .burst_override_bps(9_500)
-        .expand_backoff_ops(2)
+        .expand_backoff_ops(1)
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
-    let a = alloc_from(&ctrl, 80).unwrap();
+    let (a, in_backoff) = alloc_from(&ctrl, 80).unwrap();
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -246,17 +321,21 @@ fn backoff_expires_after_configured_alloc_attempts() {
     assert_eq!(ctrl.maybe_quiesce(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-    // Attempt 1 (backoff 2 -> 1): 80% still suppressed
-    let h1 = alloc_from(&ctrl, 80).unwrap();
+    // Attempt 1 of 1: suppressed!
+    let (h1, in_backoff) = alloc_from(&ctrl, 80).unwrap();
+    assert!(in_backoff);
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, _| unreachable!()),
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, _| {
+            unreachable!()
+        }),
         ExpandOutcome::NotNeeded
     );
 
-    // Attempt 2 (backoff 1 -> 0): backoff now expired, 81% expands!
-    let h2 = alloc_from(&ctrl, 1).unwrap();
+    // Attempt 2: backoff expired -> expands!
+    let (h2, in_backoff) = alloc_from(&ctrl, 1).unwrap();
+    assert!(!in_backoff);
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -267,21 +346,66 @@ fn backoff_expires_after_configured_alloc_attempts() {
 }
 
 #[test]
-fn forced_expansion_bypasses_thresholds_and_backoff() {
+fn full_at_bypasses_thresholds_and_rejects_stale_observed_top() {
     let policy = ElasticPolicy::new()
         .expand_backoff_ops(100)
         .min_ring_hold_ops(0);
-    let (ctrl, drops) = make_controller(&[100, 100], policy);
+    let (ctrl, drops) = make_controller(&[100, 100, 100], policy);
 
-    // Only 10% live, yet forced expansion (simulating Buddy fragmentation) opens ring 1.
-    let _a = alloc_from(&ctrl, 10).unwrap();
+    // Only 10% live, yet forced expansion at observed_top = 0 opens ring 1.
+    let (_a, _) = alloc_from(&ctrl, 10).unwrap();
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
     );
     assert_eq!(ctrl.alloc_top(), 1);
+
+    // A second thread arriving with stale observed_top = 0 must NOT over-expand
+    // into slot 2; it gets AlreadyExpanded so it retries probing slot 1.
+    assert_eq!(
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, _| {
+            panic!("stale FullAt must not provision slot 2");
+        }),
+        ExpandOutcome::AlreadyExpanded
+    );
+    assert_eq!(ctrl.alloc_top(), 1);
+}
+
+#[test]
+fn ring_drop_runs_before_drops_metric_increments() {
+    let policy = ElasticPolicy::new()
+        .expand_backoff_ops(0)
+        .min_ring_hold_ops(0);
+    let (ctrl, drops) = make_controller(&[100, 100], policy);
+    let ctrl = Arc::new(ctrl);
+    let ctrl_check = Arc::clone(&ctrl);
+
+    assert_eq!(
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+            Ok(FakeRing::with_drop_check(
+                100,
+                live,
+                Arc::clone(&drops),
+                move || {
+                    // While `R::drop` (`Dealloc`) is executing, `RingDropHook`
+                    // must NOT have run yet!
+                    let m = ctrl_check.metrics();
+                    assert_eq!(m.drops, 0);
+                    assert_eq!(m.quiescing_rings, 1);
+                    assert_eq!(m.draining_capacity, 100);
+                },
+            ))
+        }),
+        ExpandOutcome::Expanded(1)
+    );
+
+    assert_eq!(ctrl.maybe_quiesce(), 1);
+    let m = ctrl.metrics();
+    assert_eq!(m.drops, 1);
+    assert_eq!(m.quiescing_rings, 0);
+    assert_eq!(m.draining_capacity, 0);
 }
 
 #[test]
@@ -291,17 +415,17 @@ fn reopen_quiescing_ring_avoids_provisioning() {
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
-    let a = alloc_from(&ctrl, 80).unwrap();
+    let (a, in_backoff) = alloc_from(&ctrl, 80).unwrap();
     assert_eq!(
-        ctrl.try_expand::<()>(false, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
     );
 
     // Force a pin onto ring 1 by filling ring 0 completely first.
-    let fill0 = alloc_from(&ctrl, 20).unwrap();
-    let pin1 = alloc_from(&ctrl, 10).unwrap();
+    let (fill0, _) = alloc_from(&ctrl, 20).unwrap();
+    let (pin1, _) = alloc_from(&ctrl, 10).unwrap();
     assert_eq!(pin1.slot_idx(), 1);
 
     // Drop ring 0's allocations so total_live = 10 < 75 -> ring 1 quiesces while pinned.
@@ -314,8 +438,8 @@ fn reopen_quiescing_ring_avoids_provisioning() {
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 
     // Push live to 80 (10 on quiescing ring 1 + 70 on ring 0) -> re-opens ring 1 in O(1)!
-    let burst = alloc_from(&ctrl, 70).unwrap();
-    let outcome = ctrl.try_expand::<()>(false, |_, _| {
+    let (burst, in_backoff) = alloc_from(&ctrl, 70).unwrap();
+    let outcome = ctrl.try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, _| {
         panic!("reopen must not invoke provisioning callback");
     });
     assert_eq!(outcome, ExpandOutcome::Reopened(1));
@@ -340,41 +464,32 @@ fn out_of_order_drain_preserves_stack_invariants() {
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[100, 100, 100], policy);
 
-    // Open rings 1 and 2 via forced expansion.
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
     );
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(2)
     );
 
-    // Fill rings 0 and 1 so we definitely obtain a pin on ring 2, then release rings 0 and 1.
     let mut held = Vec::new();
     let mut pin2 = None;
     for _ in 0..3 {
-        let h = alloc_from(&ctrl, 100).unwrap();
+        let (h, _) = alloc_from(&ctrl, 100).unwrap();
         if h.slot_idx() == 2 {
             pin2 = Some(h);
         } else {
             held.push(h);
         }
     }
-    let pin2 = pin2.expect("must have allocated on ring 2");
-    // Drop ring 0 and ring 1 allocations, leaving only a small pin on ring 2.
+    let mut pin2 = pin2.expect("must have allocated on ring 2");
     drop(held);
-    // Replace the 100-unit pin with a 10-unit pin on ring 2 by using its live counter directly:
-    // Actually drop pin2 only after we verify quiescing; 100 units < 75% of cap(0..2)=200 ->
-    // ring 2 quiesces; then 100 is >= 75% of cap(0..1)=100 -> ring 1 stays until total_live < 75.
-    // Let's release 90 units on ring 2 to simulate a 10-unit pinned Bytes on ring 2.
     pin2.ring.ring().live.sub(90);
-    // Adjust pin2's drop amount to match remaining 10 units.
-    let mut pin2 = pin2;
     pin2.units = 10;
 
     // Now total_live = 10: both ring 2 and ring 1 cascade-quiesce!
@@ -393,7 +508,7 @@ fn out_of_order_drain_preserves_stack_invariants() {
 
     // Re-expand step 1: must provision fresh ring 1 (old ring 1 already dropped).
     assert_eq!(
-        ctrl.try_expand::<()>(true, |idx, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |idx, live| {
             assert_eq!(idx, 1);
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
@@ -405,7 +520,7 @@ fn out_of_order_drain_preserves_stack_invariants() {
 
     // Re-expand step 2: must re-open pinned ring 2 in O(1) without provisioning!
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, _| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, _| {
             panic!("ring 2 is still alive and must reopen");
         }),
         ExpandOutcome::Reopened(2)
@@ -427,16 +542,23 @@ fn cascading_quiesce_collapses_multiple_rings() {
 
     for expected in 1..=3 {
         assert_eq!(
-            ctrl.try_expand::<()>(true, |idx, live| {
-                assert_eq!(idx, expected);
-                Ok(FakeRing::new(100, live, Arc::clone(&drops)))
-            }),
+            ctrl.try_expand::<()>(
+                ExpandReason::FullAt {
+                    observed_top: expected - 1,
+                },
+                |idx, live| {
+                    assert_eq!(idx, expected);
+                    Ok(FakeRing::new(100, live, Arc::clone(&drops)))
+                }
+            ),
             ExpandOutcome::Expanded(expected)
         );
     }
     assert_eq!(ctrl.alloc_top(), 3);
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, _| unreachable!()),
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 3 }, |_, _| {
+            unreachable!()
+        }),
         ExpandOutcome::AtCapacity
     );
 
@@ -459,16 +581,15 @@ fn provisioning_error_reverts_slot_and_allows_retry() {
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
     assert_eq!(
-        ctrl.try_expand(true, |_, _| Err("oom")),
+        ctrl.try_expand(ExpandReason::FullAt { observed_top: 0 }, |_, _| Err("oom")),
         ExpandOutcome::ProvisionFailed("oom")
     );
     assert_eq!(ctrl.alloc_top(), 0);
     assert_eq!(ctrl.slot_state(1), RingState::Empty);
     assert_eq!(ctrl.metrics().expansions, 0);
 
-    // Subsequent expansion succeeds cleanly.
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -485,15 +606,16 @@ fn provisioning_panic_reverts_slot_via_drop_guard() {
     let (ctrl, drops) = make_controller(&[100, 100], policy);
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = ctrl.try_expand::<()>(true, |_, _| panic!("callback boom"));
+        let _ = ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, _| {
+            panic!("callback boom")
+        });
     }));
     assert!(panicked.is_err());
     assert_eq!(ctrl.alloc_top(), 0);
     assert_eq!(ctrl.slot_state(1), RingState::Empty);
 
-    // Controller is not wedged: next expansion succeeds.
     assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
+        ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         }),
         ExpandOutcome::Expanded(1)
@@ -508,8 +630,8 @@ fn round_robin_spreads_across_active_rings() {
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[100, 100, 100], policy);
 
-    for _ in 0..2 {
-        let _ = ctrl.try_expand::<()>(true, |_, live| {
+    for top in 0..2 {
+        let _ = ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: top }, |_, live| {
             Ok(FakeRing::new(100, live, Arc::clone(&drops)))
         });
     }
@@ -517,7 +639,7 @@ fn round_robin_spreads_across_active_rings() {
     let mut hits = vec![0usize; 3];
     let mut allocs = Vec::new();
     for _ in 0..30 {
-        let h = alloc_from(&ctrl, 1).unwrap();
+        let (h, _) = alloc_from(&ctrl, 1).unwrap();
         hits[h.slot_idx()] += 1;
         allocs.push(h);
     }
@@ -533,27 +655,24 @@ fn first_fit_packs_lower_rings_before_spilling_upward() {
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[10, 10, 10], policy);
 
-    for _ in 0..2 {
-        let _ = ctrl.try_expand::<()>(true, |_, live| {
+    for top in 0..2 {
+        let _ = ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: top }, |_, live| {
             Ok(FakeRing::new(10, live, Arc::clone(&drops)))
         });
     }
 
-    // First 10 single-unit allocations must all land on ring 0.
     let mut ring0_allocs = Vec::new();
     for _ in 0..10 {
-        let h = alloc_from(&ctrl, 1).unwrap();
+        let (h, _) = alloc_from(&ctrl, 1).unwrap();
         assert_eq!(h.slot_idx(), 0);
         ring0_allocs.push(h);
     }
 
-    // Next allocation overflows to ring 1, leaving ring 2 untouched.
-    let ring1_alloc = alloc_from(&ctrl, 1).unwrap();
+    let (ring1_alloc, _) = alloc_from(&ctrl, 1).unwrap();
     assert_eq!(ring1_alloc.slot_idx(), 1);
 
-    // Freeing one slot on ring 0 lets the next allocation land back on ring 0.
     ring0_allocs.pop();
-    let reused = alloc_from(&ctrl, 1).unwrap();
+    let (reused, _) = alloc_from(&ctrl, 1).unwrap();
     assert_eq!(reused.slot_idx(), 0);
 
     drop(reused);
@@ -568,25 +687,20 @@ fn controller_drop_with_external_pins_has_no_leak_or_underflow() {
         .min_ring_hold_ops(0);
     let (ctrl, drops) = make_controller(&[100, 100, 100], policy);
 
-    assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
-            Ok(FakeRing::new(100, live, Arc::clone(&drops)))
-        }),
-        ExpandOutcome::Expanded(1)
-    );
-    assert_eq!(
-        ctrl.try_expand::<()>(true, |_, live| {
-            Ok(FakeRing::new(100, live, Arc::clone(&drops)))
-        }),
-        ExpandOutcome::Expanded(2)
-    );
+    for top in 0..2 {
+        assert_eq!(
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: top }, |_, live| {
+                Ok(FakeRing::new(100, live, Arc::clone(&drops)))
+            }),
+            ExpandOutcome::Expanded(top + 1)
+        );
+    }
 
-    // Pin ring 0 and ring 2; quiesce ring 2 while ring 1 stays Allocating.
     let mut pin0 = None;
     let mut pin2 = None;
     let mut temp = Vec::new();
     for _ in 0..6 {
-        let h = alloc_from(&ctrl, 5).unwrap();
+        let (h, _) = alloc_from(&ctrl, 5).unwrap();
         match h.slot_idx() {
             0 if pin0.is_none() => pin0 = Some(h),
             2 if pin2.is_none() => pin2 = Some(h),
@@ -596,12 +710,9 @@ fn controller_drop_with_external_pins_has_no_leak_or_underflow() {
     drop(temp);
     assert!(pin0.is_some() && pin2.is_some());
 
-    // Drop the entire controller while external allocations still live.
     drop(ctrl);
-    // Ring 1 had no external pin, so it dropped with the controller.
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-    // Dropping external allocations drops rings 0 and 2 cleanly.
     drop(pin0);
     drop(pin2);
     assert_eq!(drops.load(Ordering::Relaxed), 3);
@@ -626,15 +737,20 @@ fn concurrent_stress_expand_quiesce_and_probe() {
         handles.push(std::thread::spawn(move || {
             let mut local = Vec::new();
             for step in 0..200 {
-                if let Some(a) = alloc_from(&ctrl, 4) {
-                    local.push(a);
-                    let _ = ctrl.try_expand::<()>(false, |_, live| {
-                        Ok(FakeRing::new(32, live, Arc::clone(&drops)))
-                    });
-                } else {
-                    let _ = ctrl.try_expand::<()>(true, |_, live| {
-                        Ok(FakeRing::new(32, live, Arc::clone(&drops)))
-                    });
+                match alloc_from(&ctrl, 4) {
+                    Ok((a, in_backoff)) => {
+                        local.push(a);
+                        let _ = ctrl
+                            .try_expand::<()>(ExpandReason::Threshold { in_backoff }, |_, live| {
+                                Ok(FakeRing::new(32, live, Arc::clone(&drops)))
+                            });
+                    }
+                    Err(observed_top) => {
+                        let _ = ctrl
+                            .try_expand::<()>(ExpandReason::FullAt { observed_top }, |_, live| {
+                                Ok(FakeRing::new(32, live, Arc::clone(&drops)))
+                            });
+                    }
                 }
                 if step % 3 == 0 {
                     local.clear();
@@ -650,7 +766,6 @@ fn concurrent_stress_expand_quiesce_and_probe() {
         h.join().unwrap();
     }
 
-    // Drain any residual hold window and verify all higher rings collapse cleanly.
     for _ in 0..16 {
         let _ = ctrl.maybe_quiesce();
     }

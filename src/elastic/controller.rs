@@ -16,10 +16,9 @@ use alloc::vec::Vec;
 
 use crate::bitmap::CacheAligned;
 use crate::elastic::policy::{ElasticPolicy, PlacementPolicy};
-use crate::elastic::slot::{RingSlot, RingState};
+use crate::elastic::slot::{RingSlot, RingState, TransitionGuard};
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::sync::hint;
 use crate::sync::ring_ref::RingArc;
 
 /// Per-slot live-units counter shared between a ring and its controller slot.
@@ -63,7 +62,7 @@ pub(crate) trait ElasticRing: Send + Sync + 'static {
 }
 
 /// Shared atomic counters and anti-thrash state owned by the controller and
-/// referenced by [`ManagedRing::drop`].
+/// referenced by [`RingDropHook::drop`].
 ///
 /// Held behind a separate `Arc` from `RingController` so `RingController ->
 /// ManagedRing -> ControllerCounters` is a strict DAG with no reference cycle.
@@ -105,32 +104,44 @@ impl ControllerCounters {
     }
 }
 
-/// Wrapper installed inside a [`RingSlot`] that pairs a ring with its
-/// quiesce-drop accounting.
-///
-/// `quiesced` is set to `true` by the controller under `transition_lock`
-/// before dropping its strong `RingArc`, and reset to `false` if `reopen`
-/// succeeds via `Weak::upgrade()`. When the final strong reference drops,
-/// `Drop` updates `quiescing_rings`, `draining_capacity`, `drops`, and arms
-/// the post-drop backoff window only if the ring was quiescing (not when an
-/// `Allocating` ring drops as part of whole-controller teardown).
-pub(crate) struct ManagedRing<R: ElasticRing> {
-    ring: R,
-    slot_idx: usize,
+/// Drop guard placed AFTER `ring: R` in [`ManagedRing`] so field drop order
+/// guarantees `R::drop` (`Dealloc` / `munmap` / `ibv_dereg_mr`) completes
+/// before `drops`, `quiescing_rings`, `draining_capacity`, and
+/// `expand_backoff_ops` are updated.
+struct RingDropHook {
     capacity: usize,
     quiesced: AtomicBool,
     counters: Arc<ControllerCounters>,
 }
 
+impl Drop for RingDropHook {
+    fn drop(&mut self) {
+        if self.quiesced.load(Ordering::Acquire) {
+            self.counters.on_quiesced_ring_dropped(self.capacity);
+        }
+    }
+}
+
+/// Wrapper installed inside a [`RingSlot`] that pairs a ring with its
+/// post-`Dealloc` drop accounting.
+///
+/// Field declaration order is load-bearing: `ring` drops BEFORE `drop_hook`.
+pub(crate) struct ManagedRing<R: ElasticRing> {
+    ring: R,
+    slot_idx: usize,
+    drop_hook: RingDropHook,
+}
+
 impl<R: ElasticRing> ManagedRing<R> {
-    fn new(ring: R, slot_idx: usize, counters: Arc<ControllerCounters>) -> Self {
-        let capacity = ring.capacity();
+    fn new(ring: R, slot_idx: usize, capacity: usize, counters: Arc<ControllerCounters>) -> Self {
         Self {
             ring,
             slot_idx,
-            capacity,
-            quiesced: AtomicBool::new(false),
-            counters,
+            drop_hook: RingDropHook {
+                capacity,
+                quiesced: AtomicBool::new(false),
+                counters,
+            },
         }
     }
 
@@ -149,16 +160,25 @@ impl<R: ElasticRing> ManagedRing<R> {
     /// Capacity of this ring in policy units.
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        self.drop_hook.capacity
     }
 }
 
-impl<R: ElasticRing> Drop for ManagedRing<R> {
-    fn drop(&mut self) {
-        if self.quiesced.load(Ordering::Acquire) {
-            self.counters.on_quiesced_ring_dropped(self.capacity);
-        }
-    }
+/// Why an allocation caller is asking the controller to evaluate expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpandReason {
+    /// Preemptive utilization check after a successful allocation.
+    ///
+    /// Pass the boolean returned by [`RingController::note_alloc_attempt`].
+    Threshold { in_backoff: bool },
+    /// All active rings up to `observed_top` returned `ArenaFull` (or failed a
+    /// Buddy order due to fragmentation).
+    ///
+    /// Only forces expansion while `alloc_top == observed_top`; if another
+    /// thread already expanded past `observed_top`, `try_expand` returns
+    /// [`ExpandOutcome::AlreadyExpanded`] so the caller retries `probe_alloc`
+    /// on the newly opened ring instead of stampeding across `max_rings`.
+    FullAt { observed_top: usize },
 }
 
 /// Result of an expansion attempt.
@@ -168,6 +188,9 @@ pub(crate) enum ExpandOutcome<E> {
     Expanded(usize),
     /// An existing `Quiescing` ring at `slot_idx` was re-opened in O(1).
     Reopened(usize),
+    /// Another thread already expanded past `observed_top`; caller should
+    /// retry `probe_alloc` on the newly opened ring(s).
+    AlreadyExpanded,
     /// All `max_rings` slots are already `Allocating`.
     AtCapacity,
     /// Current utilization (or backoff) does not warrant expansion.
@@ -221,34 +244,10 @@ pub(crate) struct RingController<R: ElasticRing> {
     cursor: CacheAligned<AtomicUsize>,
     /// Remaining frees before the newest active ring is eligible to quiesce.
     hold_remaining: CacheAligned<AtomicUsize>,
-    /// Short metadata-only spinlock serializing controller transitions.
+    /// Short metadata-only TTAS spinlock serializing controller transitions.
     /// Never held across provisioning callbacks or ring `Drop` (`Dealloc`).
     transition_lock: CacheAligned<AtomicBool>,
     counters: Arc<ControllerCounters>,
-}
-
-struct TransitionGuard<'a> {
-    lock: &'a AtomicBool,
-}
-
-impl<'a> TransitionGuard<'a> {
-    #[inline]
-    fn acquire(lock: &'a AtomicBool) -> Self {
-        while lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            hint::spin_loop();
-        }
-        Self { lock }
-    }
-}
-
-impl Drop for TransitionGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.lock.store(false, Ordering::Release);
-    }
 }
 
 /// Ensures a `Provisioning` slot reverts to `Empty` if the caller-supplied
@@ -276,8 +275,8 @@ impl<'a, R: ElasticRing> ProvisionGuard<'a, R> {
 impl<R: ElasticRing> Drop for ProvisionGuard<'_, R> {
     fn drop(&mut self) {
         if self.armed {
-            let _guard = TransitionGuard::acquire(&self.controller.transition_lock.0);
-            self.controller.slots[self.slot_idx].abort_provisioning();
+            let guard = TransitionGuard::acquire(&self.controller.transition_lock.0);
+            self.controller.slots[self.slot_idx].abort_provisioning(&guard);
         }
     }
 }
@@ -294,7 +293,7 @@ impl<R: ElasticRing> RingController<R> {
         base_ring_builder: impl FnOnce(RingLiveCounter) -> R,
     ) -> Self {
         assert!(!capacities.is_empty(), "max_rings must be at least 1");
-        debug_assert_eq!(policy.validate(), Ok(()));
+        assert_eq!(policy.validate(), Ok(()), "elastic policy must be valid");
 
         let max_rings = capacities.len();
         let mut prefix_cap = Vec::with_capacity(max_rings);
@@ -314,8 +313,17 @@ impl<R: ElasticRing> RingController<R> {
         }
 
         let base_ring = base_ring_builder(slot_live[0].clone());
-        debug_assert_eq!(base_ring.capacity(), capacities[0]);
-        let base_managed = RingArc::new(ManagedRing::new(base_ring, 0, Arc::clone(&counters)));
+        assert_eq!(
+            base_ring.capacity(),
+            capacities[0],
+            "base ring capacity must match pre-validated geometry"
+        );
+        let base_managed = RingArc::new(ManagedRing::new(
+            base_ring,
+            0,
+            capacities[0],
+            Arc::clone(&counters),
+        ));
 
         let mut slots = Vec::with_capacity(max_rings);
         slots.push(RingSlot::new_allocating(base_managed));
@@ -363,18 +371,24 @@ impl<R: ElasticRing> RingController<R> {
             .fold(0usize, |acc, c| acc.saturating_add(c.load()))
     }
 
-    /// Decrement post-drop backoff counter on an allocation attempt if active.
+    /// Record one allocation attempt against the post-drop expansion backoff
+    /// window, returning `true` if this allocation was still inside backoff.
     ///
-    /// Pure read-only relaxed load when no backoff is active (zero cache-line
-    /// invalidation in steady state).
+    /// With `expand_backoff_ops(N)`, exactly `N` allocation attempts observe
+    /// `true` after a ring drop, matching `min_ring_hold_ops(N)`. Performs a
+    /// pure read-only relaxed load when no backoff is active.
     #[inline]
-    pub(crate) fn note_alloc_attempt(&self) {
-        saturating_dec(&self.counters.backoff_remaining.0);
+    pub(crate) fn note_alloc_attempt(&self) -> bool {
+        saturating_dec(&self.counters.backoff_remaining.0) > 0
     }
 
     /// Probe active rings `0..=alloc_top` according to the configured
     /// [`PlacementPolicy`], invoking `f` with a shared `&RingArc<ManagedRing<R>>`
     /// while pinned by a [`SlotEntrant`](crate::elastic::slot::SlotEntrant).
+    ///
+    /// Returns `Ok(val)` on hit, or `Err(observed_top)` when every ring in
+    /// `0..=observed_top` returned `None`. Pass `observed_top` into
+    /// [`ExpandReason::FullAt`] to prevent N-thread over-expansion stampedes.
     ///
     /// When `alloc_top == 0`, probes ring `0` directly without touching the
     /// round-robin cursor. Slots that transition to `Quiescing` concurrently
@@ -386,11 +400,15 @@ impl<R: ElasticRing> RingController<R> {
     pub(crate) fn probe_alloc<T>(
         &self,
         mut f: impl FnMut(&RingArc<ManagedRing<R>>) -> Option<T>,
-    ) -> Option<T> {
+    ) -> Result<T, usize> {
         let top = self.alloc_top.0.load(Ordering::Acquire);
         if top == 0 {
-            let entrant = self.slots[0].enter()?;
-            return entrant.with_ring(&mut f);
+            if let Some(entrant) = self.slots[0].enter()
+                && let Some(val) = entrant.with_ring(&mut f)
+            {
+                return Ok(val);
+            }
+            return Err(0);
         }
 
         let count = top + 1;
@@ -403,90 +421,73 @@ impl<R: ElasticRing> RingController<R> {
             if let Some(entrant) = self.slots[idx].enter()
                 && let Some(val) = entrant.with_ring(&mut f)
             {
-                return Some(val);
+                return Ok(val);
             }
         }
-        None
+        Err(top)
     }
 
     /// Evaluate whether expansion is needed and, if so, either re-open
     /// `alloc_top + 1` via `Weak::upgrade()` or provision a new ring
-    /// single-flight outside the transition lock.
-    ///
-    /// - `force == true`: bypasses utilization thresholds and backoff (used
-    ///   when all open rings returned `ArenaFull` or failed a Buddy order due
-    ///   to fragmentation).
-    /// - `force == false`: checks `ElasticPolicy::should_expand` against
-    ///   `total_live` and `prefix_cap[alloc_top]`.
+    /// single-flight outside `TransitionGuard`.
     pub(crate) fn try_expand<E>(
         &self,
-        force: bool,
+        reason: ExpandReason,
         provision: impl FnOnce(usize, RingLiveCounter) -> Result<R, E>,
     ) -> ExpandOutcome<E> {
         // Lock-free fast pre-check before touching `transition_lock`.
         let top = self.alloc_top.0.load(Ordering::Acquire);
-        if top + 1 >= self.max_rings() {
-            return ExpandOutcome::AtCapacity;
-        }
-        if !force {
-            let in_backoff = self.counters.backoff_remaining.0.load(Ordering::Relaxed) > 0;
-            if !self
-                .policy
-                .should_expand(self.total_live(), self.prefix_cap[top], in_backoff)
-            {
-                return ExpandOutcome::NotNeeded;
-            }
+        match self.check_expand_needed(top, reason) {
+            ExpandOutcome::Expanded(_) => {}
+            other => return other,
         }
 
         // Metadata-only critical section to claim `target = top + 1`.
         let target = {
-            let _guard = TransitionGuard::acquire(&self.transition_lock.0);
+            let guard = TransitionGuard::acquire(&self.transition_lock.0);
             let top = self.alloc_top.0.load(Ordering::Acquire);
-            if top + 1 >= self.max_rings() {
-                return ExpandOutcome::AtCapacity;
-            }
-            if !force {
-                let in_backoff = self.counters.backoff_remaining.0.load(Ordering::Relaxed) > 0;
-                if !self
-                    .policy
-                    .should_expand(self.total_live(), self.prefix_cap[top], in_backoff)
-                {
-                    return ExpandOutcome::NotNeeded;
-                }
+            match self.check_expand_needed(top, reason) {
+                ExpandOutcome::Expanded(_) => {}
+                other => return other,
             }
 
             let target = top + 1;
             match self.slots[target].state() {
                 RingState::Provisioning => return ExpandOutcome::AlreadyProvisioning,
-                RingState::Quiescing => match self.slots[target].reopen_or_begin_provisioning() {
-                    Ok(arc) => {
-                        arc.quiesced.store(false, Ordering::Release);
-                        self.counters
-                            .quiescing_rings
-                            .fetch_sub(1, Ordering::Relaxed);
-                        self.counters
-                            .draining_capacity
-                            .fetch_sub(arc.capacity(), Ordering::Relaxed);
-                        self.counters.reopens.fetch_add(1, Ordering::Relaxed);
-                        self.hold_remaining
-                            .0
-                            .store(self.policy.get_min_ring_hold_ops(), Ordering::Relaxed);
-                        self.alloc_top.0.store(target, Ordering::Release);
-                        return ExpandOutcome::Reopened(target);
+                RingState::Quiescing => {
+                    match self.slots[target].reopen_or_begin_provisioning(&guard) {
+                        Ok(arc) => {
+                            arc.drop_hook.quiesced.store(false, Ordering::Release);
+                            self.counters.reopens.fetch_add(1, Ordering::Relaxed);
+                            self.hold_remaining
+                                .0
+                                .store(self.policy.get_min_ring_hold_ops(), Ordering::Relaxed);
+                            // Advance `alloc_top` BEFORE decrementing draining
+                            // counters so concurrent `metrics()` snapshots
+                            // never under-report reserved memory.
+                            self.alloc_top.0.store(target, Ordering::Release);
+                            self.counters
+                                .quiescing_rings
+                                .fetch_sub(1, Ordering::Relaxed);
+                            self.counters
+                                .draining_capacity
+                                .fetch_sub(arc.capacity(), Ordering::Relaxed);
+                            return ExpandOutcome::Reopened(target);
+                        }
+                        Err(()) => target,
                     }
-                    Err(()) => target,
-                },
+                }
                 RingState::Empty => {
-                    self.slots[target].begin_provisioning_from_empty();
+                    self.slots[target].begin_provisioning_from_empty(&guard);
                     target
                 }
                 RingState::Allocating => {
-                    unreachable!("slot alloc_top + 1 cannot be Allocating under transition_lock")
+                    unreachable!("slot alloc_top + 1 cannot be Allocating under TransitionGuard")
                 }
             }
         };
 
-        // Run the caller provisioning callback OUTSIDE `transition_lock`.
+        // Run the caller provisioning callback OUTSIDE `TransitionGuard`.
         // `ProvisionGuard` reverts the slot to `Empty` if `provision` panics
         // or returns `Err`.
         let mut provision_guard = ProvisionGuard::new(self, target);
@@ -494,16 +495,25 @@ impl<R: ElasticRing> RingController<R> {
             Ok(ring) => ring,
             Err(err) => return ExpandOutcome::ProvisionFailed(err),
         };
-        debug_assert_eq!(ring.capacity(), self.capacities[target]);
-        let managed = RingArc::new(ManagedRing::new(ring, target, Arc::clone(&self.counters)));
+        assert_eq!(
+            ring.capacity(),
+            self.capacities[target],
+            "provisioned ring capacity must match pre-validated geometry"
+        );
+        let managed = RingArc::new(ManagedRing::new(
+            ring,
+            target,
+            self.capacities[target],
+            Arc::clone(&self.counters),
+        ));
 
         {
-            let _guard = TransitionGuard::acquire(&self.transition_lock.0);
+            let guard = TransitionGuard::acquire(&self.transition_lock.0);
             provision_guard.disarm();
             // `quiesce()` refuses to quiesce `alloc_top` while `alloc_top + 1`
             // is `Provisioning`, so `target == alloc_top + 1` is invariant.
-            debug_assert_eq!(self.alloc_top.0.load(Ordering::Acquire) + 1, target);
-            self.slots[target].finish_provisioning(managed);
+            assert_eq!(self.alloc_top.0.load(Ordering::Acquire) + 1, target);
+            self.slots[target].finish_provisioning(managed, &guard);
             self.counters.expansions.fetch_add(1, Ordering::Relaxed);
             self.hold_remaining
                 .0
@@ -514,12 +524,37 @@ impl<R: ElasticRing> RingController<R> {
         ExpandOutcome::Expanded(target)
     }
 
+    /// Evaluate whether `reason` permits expanding above `top`. Returns
+    /// `ExpandOutcome::Expanded(top + 1)` as a proceed sentinel when expansion
+    /// should continue.
+    #[inline]
+    fn check_expand_needed<E>(&self, top: usize, reason: ExpandReason) -> ExpandOutcome<E> {
+        if let ExpandReason::FullAt { observed_top } = reason
+            && top > observed_top
+        {
+            return ExpandOutcome::AlreadyExpanded;
+        }
+        if top + 1 >= self.max_rings() {
+            return ExpandOutcome::AtCapacity;
+        }
+        if let ExpandReason::Threshold { in_backoff } = reason
+            && !self
+                .policy
+                .should_expand(self.total_live(), self.prefix_cap[top], in_backoff)
+        {
+            return ExpandOutcome::NotNeeded;
+        }
+        ExpandOutcome::Expanded(top + 1)
+    }
+
     /// Evaluate whether the top allocating ring(s) should quiesce after a free
     /// / buffer drop.
     ///
-    /// Cascades top-down while `alloc_top >= 1` and `total_live` fits within
-    /// `0..alloc_top` below `quiesce_threshold_bps`. Drops downgraded `RingArc`s
-    /// outside `transition_lock` so `Dealloc` never runs under the lock.
+    /// Cascades strictly top-down (bounded to at most `max_rings - 1` steps so
+    /// concurrent re-expansions cannot livelock a single caller) while
+    /// `alloc_top >= 1` and `total_live` fits within `0..alloc_top` below
+    /// `quiesce_threshold_bps`. Drops downgraded `RingArc`s outside
+    /// `TransitionGuard` so `Dealloc` never runs under the lock.
     ///
     /// Returns the number of rings transitioned `Allocating -> Quiescing`.
     pub(crate) fn maybe_quiesce(&self) -> usize {
@@ -543,21 +578,27 @@ impl<R: ElasticRing> RingController<R> {
         }
 
         let mut quiesced_count = 0;
-        while let Some(dropped_arc) = self.try_quiesce_top_once() {
-            // Drop outside `transition_lock` so any immediate `Dealloc` /
-            // `ManagedRing::drop` runs unlocked.
+        let mut max_slot = self.max_rings();
+        while let Some((k, dropped_arc)) = self.try_quiesce_top_once(max_slot) {
+            // Drop outside `TransitionGuard` so any immediate `Dealloc` /
+            // `RingDropHook::drop` runs unlocked.
             drop(dropped_arc);
             quiesced_count += 1;
+            max_slot = k;
+            if k <= 1 {
+                break;
+            }
         }
         quiesced_count
     }
 
-    /// Attempt to quiesce the single current `alloc_top` ring under
-    /// `transition_lock`, returning its strong `RingArc` for unlocked drop.
-    fn try_quiesce_top_once(&self) -> Option<RingArc<ManagedRing<R>>> {
-        let _guard = TransitionGuard::acquire(&self.transition_lock.0);
+    /// Attempt to quiesce the single current `alloc_top` ring (strictly below
+    /// `max_slot`) under `TransitionGuard`, returning `(k, arc)` for unlocked
+    /// drop.
+    fn try_quiesce_top_once(&self, max_slot: usize) -> Option<(usize, RingArc<ManagedRing<R>>)> {
+        let guard = TransitionGuard::acquire(&self.transition_lock.0);
         let k = self.alloc_top.0.load(Ordering::Acquire);
-        if k == 0 {
+        if k == 0 || k >= max_slot {
             return None;
         }
 
@@ -592,9 +633,9 @@ impl<R: ElasticRing> RingController<R> {
         // Remove `k` from the active prefix first so new probes stop targeting
         // it, then quiesce slot `k` (waiting for any active entrants to exit).
         self.alloc_top.0.store(k - 1, Ordering::Release);
-        let arc = self.slots[k].quiesce();
-        arc.quiesced.store(true, Ordering::Release);
-        Some(arc)
+        let arc = self.slots[k].quiesce(&guard);
+        arc.drop_hook.quiesced.store(true, Ordering::Release);
+        Some((k, arc))
     }
 
     /// Snapshot current ring-level metrics.
