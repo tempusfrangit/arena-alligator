@@ -16,7 +16,7 @@ mod loom_tests;
 pub use controller::ElasticRingMetrics;
 pub use policy::{
     DEFAULT_BURST_OVERRIDE_BPS, DEFAULT_EXPAND_BACKOFF_OPS, DEFAULT_EXPAND_THRESHOLD_BPS,
-    DEFAULT_MIN_RING_HOLD_OPS, DEFAULT_QUIESCE_THRESHOLD_BPS, ElasticPolicy,
+    DEFAULT_MIN_RING_HOLD_OPS, DEFAULT_QUIESCE_THRESHOLD_BPS, ElasticPolicy, PlacementPolicy,
 };
 pub use slot::RingState;
 

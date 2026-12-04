@@ -2,8 +2,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::elastic::{
-    ElasticPolicy, ElasticRing, ExpandOutcome, ManagedRing, RingController, RingLiveCounter,
-    RingState,
+    ElasticPolicy, ElasticRing, ExpandOutcome, ManagedRing, PlacementPolicy, RingController,
+    RingLiveCounter, RingState,
 };
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -523,6 +523,42 @@ fn round_robin_spreads_across_active_rings() {
     }
     assert_eq!(hits, vec![10, 10, 10]);
     drop(allocs);
+}
+
+#[test]
+fn first_fit_packs_lower_rings_before_spilling_upward() {
+    let policy = ElasticPolicy::new()
+        .placement(PlacementPolicy::FirstFit)
+        .expand_backoff_ops(0)
+        .min_ring_hold_ops(0);
+    let (ctrl, drops) = make_controller(&[10, 10, 10], policy);
+
+    for _ in 0..2 {
+        let _ = ctrl.try_expand::<()>(true, |_, live| {
+            Ok(FakeRing::new(10, live, Arc::clone(&drops)))
+        });
+    }
+
+    // First 10 single-unit allocations must all land on ring 0.
+    let mut ring0_allocs = Vec::new();
+    for _ in 0..10 {
+        let h = alloc_from(&ctrl, 1).unwrap();
+        assert_eq!(h.slot_idx(), 0);
+        ring0_allocs.push(h);
+    }
+
+    // Next allocation overflows to ring 1, leaving ring 2 untouched.
+    let ring1_alloc = alloc_from(&ctrl, 1).unwrap();
+    assert_eq!(ring1_alloc.slot_idx(), 1);
+
+    // Freeing one slot on ring 0 lets the next allocation land back on ring 0.
+    ring0_allocs.pop();
+    let reused = alloc_from(&ctrl, 1).unwrap();
+    assert_eq!(reused.slot_idx(), 0);
+
+    drop(reused);
+    drop(ring1_alloc);
+    drop(ring0_allocs);
 }
 
 #[test]

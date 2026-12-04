@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::bitmap::CacheAligned;
-use crate::elastic::policy::ElasticPolicy;
+use crate::elastic::policy::{ElasticPolicy, PlacementPolicy};
 use crate::elastic::slot::{RingSlot, RingState};
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -372,12 +372,13 @@ impl<R: ElasticRing> RingController<R> {
         saturating_dec(&self.counters.backoff_remaining.0);
     }
 
-    /// Probe active rings `0..=alloc_top` in round-robin order, invoking `f`
-    /// with a shared `&RingArc<ManagedRing<R>>` while pinned by a
-    /// [`SlotEntrant`](crate::elastic::slot::SlotEntrant).
+    /// Probe active rings `0..=alloc_top` according to the configured
+    /// [`PlacementPolicy`], invoking `f` with a shared `&RingArc<ManagedRing<R>>`
+    /// while pinned by a [`SlotEntrant`](crate::elastic::slot::SlotEntrant).
     ///
     /// When `alloc_top == 0`, probes ring `0` directly without touching the
-    /// round-robin cursor.
+    /// round-robin cursor. Slots that transition to `Quiescing` concurrently
+    /// are skipped lock-free via `enter() == None`.
     ///
     /// The entrant guard is always dropped before `probe_alloc` returns, so
     /// callers can safely invoke [`try_expand`](Self::try_expand) immediately
@@ -393,7 +394,10 @@ impl<R: ElasticRing> RingController<R> {
         }
 
         let count = top + 1;
-        let start = self.cursor.0.fetch_add(1, Ordering::Relaxed) % count;
+        let start = match self.policy.get_placement() {
+            PlacementPolicy::RoundRobin => self.cursor.0.fetch_add(1, Ordering::Relaxed) % count,
+            PlacementPolicy::FirstFit => 0,
+        };
         for offset in 0..count {
             let idx = (start + offset) % count;
             if let Some(entrant) = self.slots[idx].enter()

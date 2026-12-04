@@ -26,6 +26,28 @@ pub const DEFAULT_EXPAND_BACKOFF_OPS: usize = 256;
 /// in free operations.
 pub const DEFAULT_MIN_RING_HOLD_OPS: usize = 64;
 
+/// How allocations choose among open (`Allocating`) rings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlacementPolicy {
+    /// Distribute allocations across all open rings via a round-robin cursor
+    /// (default). Minimizes bitmap contention under concurrent load.
+    #[default]
+    RoundRobin,
+    /// Probe open rings in ascending order starting from base ring `0`.
+    ///
+    /// Keeps expansion rings colder so they drain and contract sooner, or
+    /// prioritizes a caller-supplied base region (such as static or NUMA-local
+    /// memory).
+    ///
+    /// # Performance
+    ///
+    /// Concentrating traffic onto ring `0` increases bitmap contention and
+    /// can/will reduce multi-threaded throughput compared to
+    /// [`PlacementPolicy::RoundRobin`].
+    FirstFit,
+}
+
 /// Tunable thresholds and anti-thrash windows governing elastic ring expansion
 /// and contraction.
 ///
@@ -39,17 +61,12 @@ pub struct ElasticPolicy {
     burst_override_bps: u16,
     expand_backoff_ops: usize,
     min_ring_hold_ops: usize,
+    placement: PlacementPolicy,
 }
 
 impl Default for ElasticPolicy {
     fn default() -> Self {
-        Self {
-            expand_threshold_bps: DEFAULT_EXPAND_THRESHOLD_BPS,
-            quiesce_threshold_bps: DEFAULT_QUIESCE_THRESHOLD_BPS,
-            burst_override_bps: DEFAULT_BURST_OVERRIDE_BPS,
-            expand_backoff_ops: DEFAULT_EXPAND_BACKOFF_OPS,
-            min_ring_hold_ops: DEFAULT_MIN_RING_HOLD_OPS,
-        }
+        Self::new()
     }
 }
 
@@ -60,6 +77,7 @@ impl ElasticPolicy {
     /// - burst override at 90% (`9000` bps)
     /// - post-drop backoff of 256 allocations
     /// - minimum ring hold of 64 frees
+    /// - [`PlacementPolicy::RoundRobin`] placement
     pub const fn new() -> Self {
         Self {
             expand_threshold_bps: DEFAULT_EXPAND_THRESHOLD_BPS,
@@ -67,6 +85,7 @@ impl ElasticPolicy {
             burst_override_bps: DEFAULT_BURST_OVERRIDE_BPS,
             expand_backoff_ops: DEFAULT_EXPAND_BACKOFF_OPS,
             min_ring_hold_ops: DEFAULT_MIN_RING_HOLD_OPS,
+            placement: PlacementPolicy::RoundRobin,
         }
     }
 
@@ -113,6 +132,16 @@ impl ElasticPolicy {
         self
     }
 
+    /// Set how allocations select among open rings.
+    ///
+    /// Defaults to [`PlacementPolicy::RoundRobin`]. Choosing
+    /// [`PlacementPolicy::FirstFit`] concentrates traffic onto lower rings and
+    /// can/will reduce multi-threaded throughput.
+    pub const fn placement(mut self, placement: PlacementPolicy) -> Self {
+        self.placement = placement;
+        self
+    }
+
     /// Configured expansion threshold in basis points.
     pub const fn get_expand_threshold_bps(&self) -> u16 {
         self.expand_threshold_bps
@@ -136,6 +165,11 @@ impl ElasticPolicy {
     /// Configured minimum ring hold window in frees.
     pub const fn get_min_ring_hold_ops(&self) -> usize {
         self.min_ring_hold_ops
+    }
+
+    /// Configured ring placement policy.
+    pub const fn get_placement(&self) -> PlacementPolicy {
+        self.placement
     }
 
     /// Validate that all thresholds are in range and ordered:
@@ -210,6 +244,8 @@ mod tests {
         assert_eq!(policy.get_burst_override_bps(), 9_000);
         assert_eq!(policy.get_expand_backoff_ops(), 256);
         assert_eq!(policy.get_min_ring_hold_ops(), 64);
+        assert_eq!(policy.get_placement(), PlacementPolicy::RoundRobin);
+        assert_eq!(PlacementPolicy::default(), PlacementPolicy::RoundRobin);
     }
 
     #[test]
