@@ -39,6 +39,8 @@ pub enum BuildError {
     ZeroUsableSlots,
     /// Null pointer provided to `from_raw`.
     NullPointer,
+    /// Elastic ring policy parameters are out of range or inconsistent.
+    InvalidElasticPolicy,
 }
 
 impl fmt::Display for BuildError {
@@ -59,6 +61,9 @@ impl fmt::Display for BuildError {
                 write!(f, "no usable slots fit in the provided backing memory")
             }
             BuildError::NullPointer => write!(f, "null pointer provided to from_raw"),
+            BuildError::InvalidElasticPolicy => {
+                write!(f, "invalid elastic ring policy thresholds")
+            }
         }
     }
 }

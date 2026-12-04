@@ -140,6 +140,7 @@ mod bitmap;
 mod buddy;
 mod buffer;
 mod dealloc;
+mod elastic;
 mod error;
 mod ext;
 mod geometry;
