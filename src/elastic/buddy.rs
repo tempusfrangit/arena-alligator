@@ -275,14 +275,13 @@ impl ElasticBuddyConfig {
                 let ptr = region.ptr.as_ptr();
                 if (ptr as usize) & (spec.alignment - 1) != 0 {
                     // SAFETY: Provider transferred ownership of `ptr..ptr+len`
-                    // to `RingRegion`; release it rather than leaking memory or
-                    // OS/RDMA registrations on validation rejection.
-                    unsafe { region.dealloc.dealloc(ptr, region.len) };
+                    // to `RingRegion`; drop metadata before releasing backing.
+                    unsafe { region.release() };
                     return Err(BuildError::InvalidAlignment);
                 }
                 if region.len < spec.total_size {
                     // SAFETY: Same ownership release as alignment rejection.
-                    unsafe { region.dealloc.dealloc(ptr, region.len) };
+                    unsafe { region.release() };
                     return Err(BuildError::SlotSizeExceedsBacking);
                 }
                 // SAFETY: Caller of `with_provider` upheld `from_raw` safety
@@ -641,27 +640,22 @@ impl ElasticBuddyArena {
         };
 
         #[cfg(not(loom))]
-        const TRANSIENT_SPLIT_REPROBES: usize = 8;
+        const MAX_MUTATION_REPROBES: usize = 64;
         #[cfg(loom)]
-        const TRANSIENT_SPLIT_REPROBES: usize = 0;
+        const MAX_MUTATION_REPROBES: usize = 0;
 
         let req_block = len
             .get()
             .max(self.inner.config.min_block_size)
             .next_power_of_two();
-        let mut split_reprobes = TRANSIENT_SPLIT_REPROBES;
+        let mut mutation_reprobes = 0usize;
         let mut retries = self.inner.controller.max_rings();
         loop {
             match self.inner.controller.probe_alloc(|managed| {
                 let ring = managed.ring();
                 let target_order = ring.inner.order_for_request(len.get())?;
-                let (order, block_idx) = ring.inner.try_claim_block(target_order)?;
-                // Split immediately before updating counters or exiting
-                // `SlotEntrant` so split remainders become visible to
-                // concurrent probes without triggering false `FullAt`
-                // expansions or `ArenaFull`.
                 let (final_order, final_block_idx, splits) =
-                    ring.inner.split_down_raw(order, block_idx, target_order);
+                    ring.inner.claim_and_split_tracked(target_order)?;
                 let target_size = ring.inner.block_size(target_order);
                 ring.live.add(target_size);
                 self.inner
@@ -686,23 +680,26 @@ impl ElasticBuddyArena {
                     });
                 }
                 Err(observed_top) => {
-                    // A concurrent `split_down_raw` or `free_and_coalesce`
-                    // briefly hides a large block from the bitmaps while
-                    // publishing its children or merged parent. When active
-                    // rings clearly have ample free capacity and can hold
-                    // `req_block`, spin-reprobe briefly before triggering a
-                    // `FullAt` ring expansion or false `ArenaFull`.
-                    if split_reprobes > 0
+                    // Re-probe ONLY while an active ring actually has an
+                    // in-flight split or buddy-coalesce mutation holding a
+                    // parent block off the bitmaps. Avoids both false
+                    // exhaustion/expansion during concurrent splits AND wasted
+                    // re-probes under real external fragmentation.
+                    if mutation_reprobes < MAX_MUTATION_REPROBES
                         && req_block <= self.inner.config.geometries[observed_top].total_size()
-                        && self
-                            .inner
-                            .controller
-                            .active_capacity()
-                            .saturating_sub(self.inner.controller.total_live())
-                            >= req_block.saturating_mul(2)
+                        && self.inner.controller.fold_active(false, |acc, managed| {
+                            acc || managed.ring().inner.has_in_flight_mutations()
+                        })
                     {
-                        split_reprobes -= 1;
-                        core::hint::spin_loop();
+                        mutation_reprobes += 1;
+                        if mutation_reprobes <= 8 {
+                            core::hint::spin_loop();
+                        } else {
+                            #[cfg(feature = "std")]
+                            std::thread::yield_now();
+                            #[cfg(not(feature = "std"))]
+                            core::hint::spin_loop();
+                        }
                         continue;
                     }
                     if retries == 0 {

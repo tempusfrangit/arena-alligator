@@ -573,13 +573,6 @@ impl<R: ElasticRing> RingController<R> {
         self.counters.alloc_top.0.load(Ordering::Acquire)
     }
 
-    /// Total capacity of currently `Allocating` rings (`0..=alloc_top`) in policy
-    /// units.
-    #[inline]
-    pub(crate) fn active_capacity(&self) -> usize {
-        self.prefix_cap[self.alloc_top()]
-    }
-
     /// Current lifecycle state of `slot_idx`.
     #[cfg(test)]
     pub(crate) fn slot_state(&self, slot_idx: usize) -> RingState {

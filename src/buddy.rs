@@ -20,6 +20,10 @@ pub(crate) struct BuddyArenaInner {
     pub(crate) max_order: usize,
     pub(crate) free_bitmaps: Box<[AtomicBitmap]>,
     pub(crate) nonempty_orders: AtomicUsize,
+    /// Count of in-flight multi-order split or buddy-coalesce mutations
+    /// currently holding a parent block off the free bitmaps while publishing
+    /// its children or merged ancestor.
+    in_flight_mutations: AtomicUsize,
     pub(crate) auto_spill: bool,
     pub(crate) cap_capacity: bool,
     pub(crate) init_policy: crate::arena::InitPolicy,
@@ -56,6 +60,23 @@ impl Drop for BuddyArenaInner {
                 core::mem::replace(&mut self.dealloc, crate::dealloc::ErasedDealloc::noop());
             dealloc.dealloc(self.ptr, self.dealloc_len);
         }
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -406,6 +427,7 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
             max_order,
             free_bitmaps: free_bitmaps.into_boxed_slice(),
             nonempty_orders: AtomicUsize::new(1usize << max_order),
+            in_flight_mutations: AtomicUsize::new(0),
             auto_spill: self.config.auto_spill,
             cap_capacity: false,
             init_policy: self.config.init_policy,
@@ -943,6 +965,7 @@ impl BuddyArenaInner {
             max_order,
             free_bitmaps,
             nonempty_orders: AtomicUsize::new(1usize << max_order),
+            in_flight_mutations: AtomicUsize::new(0),
             auto_spill,
             cap_capacity: geometry.cap_capacity(),
             init_policy,
@@ -985,6 +1008,7 @@ impl BuddyArenaInner {
         let (free_bitmaps, zeroed_bitmap) = match Self::alloc_bitmaps(geometry, init_policy) {
             Ok(pair) => pair,
             Err(err) => {
+                drop(meta);
                 // SAFETY: caller transferred ownership of `ptr..ptr+dealloc_len`
                 // and `dealloc`; release it rather than leaking on metadata OOM.
                 unsafe { dealloc.dealloc(ptr, dealloc_len) };
@@ -1000,6 +1024,7 @@ impl BuddyArenaInner {
             max_order,
             free_bitmaps,
             nonempty_orders: AtomicUsize::new(1usize << max_order),
+            in_flight_mutations: AtomicUsize::new(0),
             auto_spill,
             cap_capacity: geometry.cap_capacity(),
             init_policy,
@@ -1030,6 +1055,27 @@ impl BuddyArenaInner {
 
     /// Claim a free block of order `>= target_order` using the summary bitmask
     /// with full-scan fallback.
+    #[inline]
+    pub(crate) fn has_in_flight_mutations(&self) -> bool {
+        self.in_flight_mutations.load(Ordering::Acquire) > 0
+    }
+
+    /// Claim and split a block of at least `target_order`, tracking
+    /// `in_flight_mutations` only when a multi-order split is needed (exact-fit
+    /// allocations incur zero extra atomic RMWs).
+    pub(crate) fn claim_and_split_tracked(
+        &self,
+        target_order: usize,
+    ) -> Option<(usize, usize, usize)> {
+        if let Some(block_idx) = self.free_bitmaps[target_order].try_alloc() {
+            self.maybe_clear_summary(target_order);
+            return Some((target_order, block_idx, 0));
+        }
+        let _guard = InFlightGuard::enter(&self.in_flight_mutations);
+        let (order, block_idx) = self.try_claim_block(target_order)?;
+        Some(self.split_down_raw(order, block_idx, target_order))
+    }
+
     pub(crate) fn try_claim_block(&self, target_order: usize) -> Option<(usize, usize)> {
         let summary = self.nonempty_orders.load(Ordering::Acquire);
         self.try_claim_from_orders(target_order, Some(summary))
@@ -1132,6 +1178,7 @@ impl BuddyArenaInner {
         mut block_idx: usize,
     ) -> (usize, usize) {
         let mut coalesces = 0usize;
+        let mut _in_flight: Option<InFlightGuard<'_>> = None;
         loop {
             if order == self.max_order {
                 self.mark_nonempty(order);
@@ -1150,6 +1197,9 @@ impl BuddyArenaInner {
                 if !bitmap.try_claim_pair(block_idx) {
                     break;
                 }
+            }
+            if _in_flight.is_none() {
+                _in_flight = Some(InFlightGuard::enter(&self.in_flight_mutations));
             }
             self.maybe_clear_summary(order);
             block_idx /= 2;
