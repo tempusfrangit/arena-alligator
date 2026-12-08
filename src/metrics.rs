@@ -93,12 +93,12 @@ impl MetricsState {
         self.spills.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_splits(&self, count: u64) {
-        self.splits.fetch_add(count as usize, Ordering::Relaxed);
+    pub(crate) fn record_splits(&self, count: usize) {
+        self.splits.fetch_add(count, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_coalesce(&self) {
-        self.coalesces.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_coalesces(&self, count: usize) {
+        self.coalesces.fetch_add(count, Ordering::Relaxed);
     }
 
     pub(crate) fn fixed_snapshot(&self) -> FixedArenaMetrics {

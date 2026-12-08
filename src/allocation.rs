@@ -1,6 +1,7 @@
 use crate::arena::ArenaInner;
 use crate::buddy::BuddyArenaInner;
 use crate::elastic::ManagedRing;
+use crate::elastic::buddy::BuddyRing;
 use crate::elastic::fixed::FixedRing;
 use crate::sync::Arc;
 use crate::sync::ring_ref::RingArc;
@@ -16,6 +17,11 @@ pub(crate) enum Allocation {
     },
     Buddy {
         inner: Arc<BuddyArenaInner>,
+        order: usize,
+        block_idx: usize,
+    },
+    ElasticBuddy {
+        ring: RingArc<ManagedRing<BuddyRing>>,
         order: usize,
         block_idx: usize,
     },
@@ -82,6 +88,28 @@ impl Allocation {
                 inner.metrics.record_free(inner.block_size(order));
                 inner.release_block(order, block_idx);
             }
+            Self::ElasticBuddy {
+                ref ring,
+                order,
+                block_idx,
+            } => {
+                let r = ring.ring();
+                let block_size = r.inner.block_size(order);
+                // SAFETY: caller exclusively owns `(order, block_idx)`.
+                unsafe { r.inner.scrub_on_release(order, block_idx) };
+                r.record_block_freed(block_size);
+                let (final_order, coalesces) = r.inner.free_and_coalesce(order, block_idx);
+                if coalesces > 0 {
+                    r.record_coalesces(coalesces);
+                }
+                #[cfg(feature = "async-alloc")]
+                if let Some(wake_handle) = &r.inner.wake_handle {
+                    wake_handle.wake(final_order);
+                }
+                #[cfg(not(feature = "async-alloc"))]
+                let _ = final_order;
+                r.maybe_quiesce();
+            }
         }
     }
 
@@ -90,6 +118,7 @@ impl Allocation {
             Self::Fixed { inner, .. } => inner.metrics.record_frozen(),
             Self::ElasticFixed { ring, .. } => ring.ring().record_frozen(),
             Self::Buddy { inner, .. } => inner.metrics.record_frozen(),
+            Self::ElasticBuddy { ring, .. } => ring.ring().record_frozen(),
         }
     }
 
@@ -98,6 +127,7 @@ impl Allocation {
             Self::Fixed { inner, .. } => inner.metrics.record_spill(),
             Self::ElasticFixed { ring, .. } => ring.ring().record_spill(),
             Self::Buddy { inner, .. } => inner.metrics.record_spill(),
+            Self::ElasticBuddy { ring, .. } => ring.ring().record_spill(),
         }
     }
 
@@ -106,7 +136,8 @@ impl Allocation {
         match self {
             Self::Fixed { inner, .. } => inner.ring_meta(),
             Self::ElasticFixed { ring, .. } => ring.ring().inner.ring_meta(),
-            Self::Buddy { .. } => None,
+            Self::Buddy { inner, .. } => inner.ring_meta(),
+            Self::ElasticBuddy { ring, .. } => ring.ring().inner.ring_meta(),
         }
     }
 }
@@ -125,6 +156,13 @@ impl core::fmt::Debug for Allocation {
                 order, block_idx, ..
             } => f
                 .debug_struct("Buddy")
+                .field("order", order)
+                .field("block_idx", block_idx)
+                .finish(),
+            Self::ElasticBuddy {
+                order, block_idx, ..
+            } => f
+                .debug_struct("ElasticBuddy")
                 .field("order", order)
                 .field("block_idx", block_idx)
                 .finish(),

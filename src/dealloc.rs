@@ -101,6 +101,7 @@ impl ErasedDealloc {
     /// Always boxes `D`. For zero-sized types like `NoDealloc` the
     /// box is a no-op allocation; for sized types like `HeapDealloc`
     /// it stores the `Layout` on the heap once at construction time.
+    #[cfg(test)]
     pub(crate) fn new<D: Dealloc>(dealloc: D) -> Self {
         match Self::try_new(dealloc) {
             Ok(erased) => erased,
@@ -135,7 +136,13 @@ impl ErasedDealloc {
     /// A no-op sentinel used as a replacement value in Drop impls
     /// after the real deallocator has been taken.
     pub(crate) fn noop() -> Self {
-        Self::new(NoDealloc)
+        unsafe fn noop_drop(_data: NonNull<()>, _ptr: *mut u8, _len: usize) {}
+        unsafe fn noop_free(_data: NonNull<()>) {}
+        Self {
+            data: NonNull::dangling(),
+            drop_fn: noop_drop,
+            free_fn: noop_free,
+        }
     }
 
     /// Call the erased deallocator. Consumes the payload.

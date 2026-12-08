@@ -28,6 +28,9 @@ pub(crate) struct BuddyArenaInner {
     /// when `init_policy == Zero`. Write-once: return path sets bits, alloc
     /// path only reads.
     pub(crate) zeroed_bitmap: Option<AtomicBitmap>,
+    /// Optional type-erased per-ring metadata (`Option<Box<dyn Any + Send + Sync>>`),
+    /// exposed in O(1) via `Buffer::ring_meta` and `RawRegion::ring_meta`.
+    pub(crate) meta: Option<Box<dyn core::any::Any + Send + Sync>>,
     dealloc: crate::dealloc::ErasedDealloc,
     #[cfg(feature = "async-alloc")]
     pub(crate) wake_handle: Option<crate::async_alloc::BuddyWakeHandle>,
@@ -207,22 +210,8 @@ impl BuddyArena {
         let block_size = self.block_size(final_order);
         let offset = self.block_offset(final_order, final_block_idx);
 
-        match self.inner.init_policy {
-            crate::arena::InitPolicy::Zero => {
-                if let Some(ref zeroed_bm) = self.inner.zeroed_bitmap {
-                    let order0_start = final_block_idx * (1 << final_order);
-                    let order0_end = order0_start + (1 << final_order);
-                    if !zeroed_bm.all_set_in_range(order0_start, order0_end) {
-                        // SAFETY: ptr+offset..ptr+offset+block_size is within the arena
-                        // allocation and exclusively owned (bitmap claim above).
-                        unsafe {
-                            crate::arena::zeroize_region(self.inner.ptr.add(offset), block_size);
-                        }
-                    }
-                }
-            }
-            crate::arena::InitPolicy::Uninit => {}
-        }
+        // SAFETY: `(final_order, final_block_idx)` is exclusively owned.
+        unsafe { self.inner.zero_if_cold(final_order, final_block_idx) };
 
         self.inner.metrics.record_alloc_success(block_size);
 
@@ -266,72 +255,35 @@ impl BuddyArena {
     }
 
     pub(crate) fn order_for_request(&self, len: usize) -> Option<usize> {
-        // checked: len > usize::MAX/2 would panic in debug and wrap to 0 in
-        // release, and the wrapped 0 slips past the total_size guard.
-        let size = len
-            .max(self.inner.min_block_size)
-            .checked_next_power_of_two()?;
-        if size > self.inner.total_size {
-            return None;
-        }
-        Some(size.trailing_zeros() as usize - self.inner.min_block_size.trailing_zeros() as usize)
+        self.inner.order_for_request(len)
     }
 
     pub(crate) fn try_allocate_from_summary(&self, target_order: usize) -> Option<(usize, usize)> {
         let summary = self.inner.nonempty_orders.load(Ordering::Acquire);
-        self.try_allocate_from_orders(target_order, Some(summary))
+        self.inner
+            .try_claim_from_orders(target_order, Some(summary))
     }
 
     pub(crate) fn try_allocate_from_full_scan(
         &self,
         target_order: usize,
     ) -> Option<(usize, usize)> {
-        self.try_allocate_from_orders(target_order, None)
-    }
-
-    fn try_allocate_from_orders(
-        &self,
-        target_order: usize,
-        summary: Option<usize>,
-    ) -> Option<(usize, usize)> {
-        for order in target_order..=self.inner.max_order {
-            if let Some(bits) = summary
-                && bits & (1usize << order) == 0
-            {
-                continue;
-            }
-            if let Some(block_idx) = self.inner.free_bitmaps[order].try_alloc() {
-                self.inner.maybe_clear_summary(order);
-                return Some((order, block_idx));
-            }
-        }
-        None
+        self.inner.try_claim_from_orders(target_order, None)
     }
 
     pub(crate) fn split_down(
         &self,
-        mut order: usize,
-        mut block_idx: usize,
+        order: usize,
+        block_idx: usize,
         target_order: usize,
     ) -> (usize, usize) {
-        let mut split_steps = 0u64;
-        while order > target_order {
-            let child_order = order - 1;
-            let left_child = block_idx * 2;
-            let right_child = left_child + 1;
-
-            self.inner.mark_nonempty(child_order);
-            self.inner.free_bitmaps[child_order].free(right_child);
-
-            order = child_order;
-            block_idx = left_child;
-            split_steps += 1;
-        }
+        let (order, block_idx, split_steps) =
+            self.inner.split_down_raw(order, block_idx, target_order);
 
         if split_steps > 0 {
             self.inner.metrics.record_splits(split_steps);
             #[cfg(feature = "async-alloc")]
-            self.wake_for_split(order, order + split_steps as usize - 1);
+            self.wake_for_split(order, order + split_steps - 1);
         }
 
         (order, block_idx)
@@ -423,10 +375,13 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
 
         let (min_block_size, max_order) = self.hint.resolve(self.len)?;
 
-        let mut free_bitmaps = Vec::with_capacity(max_order + 1);
+        let mut free_bitmaps = Vec::new();
+        free_bitmaps
+            .try_reserve_exact(max_order + 1)
+            .map_err(|_| BuildError::OutOfMemory)?;
         for order in 0..=max_order {
             let block_count = blocks_at_order(max_order, order);
-            free_bitmaps.push(AtomicBitmap::new_empty(block_count));
+            free_bitmaps.push(AtomicBitmap::try_new_empty(block_count)?);
         }
         free_bitmaps[max_order].free(0);
 
@@ -434,9 +389,11 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
         let total_usable = min_block_size << max_order;
 
         let zeroed_bitmap = match self.config.init_policy {
-            crate::arena::InitPolicy::Zero => Some(AtomicBitmap::new_empty(order0_count)),
+            crate::arena::InitPolicy::Zero => Some(AtomicBitmap::try_new_empty(order0_count)?),
             crate::arena::InitPolicy::Uninit => None,
         };
+        let dealloc = crate::dealloc::ErasedDealloc::try_new(self.dealloc)
+            .map_err(|_| BuildError::OutOfMemory)?;
 
         let inner = BuddyArenaInner {
             ptr: self.ptr,
@@ -451,7 +408,8 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
             init_policy: self.config.init_policy,
             metrics: MetricsState::new(total_usable),
             zeroed_bitmap,
-            dealloc: crate::dealloc::ErasedDealloc::new(self.dealloc),
+            meta: None,
+            dealloc,
             #[cfg(feature = "async-alloc")]
             wake_handle: waker,
             #[cfg(feature = "async-alloc")]
@@ -702,52 +660,14 @@ impl<Mode> BuddyArenaBuilder<Mode> {
         self,
         #[cfg(feature = "async-alloc")] waker: Option<crate::async_alloc::BuddyWakeHandle>,
     ) -> Result<BuddyArena, BuildError> {
-        let total_size = self.geometry.total_size();
-        let min_block_size = self.geometry.min_block_size();
-        let max_order = self.geometry.max_order();
-        let alignment = self.geometry.alignment();
-
-        let layout =
-            Layout::from_size_align(total_size, alignment).map_err(|_| BuildError::SizeOverflow)?;
-
-        // SAFETY: layout has non-zero size and valid alignment.
-        let ptr = unsafe { alloc::alloc::alloc(layout) };
-        if ptr.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-
-        let mut free_bitmaps = Vec::with_capacity(max_order + 1);
-        for order in 0..=max_order {
-            let block_count = blocks_at_order(max_order, order);
-            free_bitmaps.push(AtomicBitmap::new_empty(block_count));
-        }
-        free_bitmaps[max_order].free(0);
-
-        let order0_count = blocks_at_order(max_order, 0);
-        let zeroed_bitmap = match self.config.init_policy {
-            crate::arena::InitPolicy::Zero => Some(AtomicBitmap::new_empty(order0_count)),
-            crate::arena::InitPolicy::Uninit => None,
-        };
-
-        let inner = BuddyArenaInner {
-            ptr,
-            total_size,
-            dealloc_len: total_size,
-            min_block_size,
-            max_order,
-            free_bitmaps: free_bitmaps.into_boxed_slice(),
-            nonempty_orders: AtomicUsize::new(1usize << max_order),
-            auto_spill: self.config.auto_spill,
-            cap_capacity: self.geometry.cap_capacity(),
-            init_policy: self.config.init_policy,
-            metrics: MetricsState::new(total_size),
-            zeroed_bitmap,
-            dealloc: crate::dealloc::ErasedDealloc::new(crate::dealloc::HeapDealloc::new(layout)),
+        let inner = BuddyArenaInner::new_heap_fallible(
+            self.geometry,
+            self.config.auto_spill,
+            self.config.init_policy,
+            None,
             #[cfg(feature = "async-alloc")]
-            wake_handle: waker,
-            #[cfg(feature = "async-alloc")]
-            waiting: AtomicUsize::new(0),
-        };
+            waker,
+        )?;
 
         Ok(BuddyArena {
             inner: Arc::new(inner),
@@ -956,11 +876,236 @@ impl BuddyArenaBuilder<crate::arena::HazmatRaw> {
 }
 
 impl BuddyArenaInner {
+    /// Allocate a buddy backing ring on the heap using a fallible path
+    /// (returning `Err(BuildError::OutOfMemory)` on null instead of aborting).
+    fn alloc_bitmaps(
+        geometry: crate::geometry::BuddyGeometry,
+        init_policy: crate::arena::InitPolicy,
+    ) -> Result<(Box<[AtomicBitmap]>, Option<AtomicBitmap>), BuildError> {
+        let max_order = geometry.max_order();
+        let mut free_bitmaps = Vec::new();
+        free_bitmaps
+            .try_reserve_exact(max_order + 1)
+            .map_err(|_| BuildError::OutOfMemory)?;
+        for order in 0..=max_order {
+            let block_count = blocks_at_order(max_order, order);
+            free_bitmaps.push(AtomicBitmap::try_new_empty(block_count)?);
+        }
+        free_bitmaps[max_order].free(0);
+
+        let order0_count = blocks_at_order(max_order, 0);
+        let zeroed_bitmap = match init_policy {
+            crate::arena::InitPolicy::Zero => Some(AtomicBitmap::try_new_empty(order0_count)?),
+            crate::arena::InitPolicy::Uninit => None,
+        };
+        debug_assert_eq!(free_bitmaps.len(), free_bitmaps.capacity());
+        Ok((free_bitmaps.into_boxed_slice(), zeroed_bitmap))
+    }
+
+    pub(crate) fn new_heap_fallible(
+        geometry: crate::geometry::BuddyGeometry,
+        auto_spill: bool,
+        init_policy: crate::arena::InitPolicy,
+        page_size: Option<usize>,
+        #[cfg(feature = "async-alloc")] waker: Option<crate::async_alloc::BuddyWakeHandle>,
+    ) -> Result<Self, BuildError> {
+        let total_size = geometry.total_size();
+        let alignment = geometry.alignment();
+        let layout =
+            Layout::from_size_align(total_size, alignment).map_err(|_| BuildError::SizeOverflow)?;
+
+        // Allocate metadata before acquiring/prefaulting the backing slab so
+        // metadata OOM fails cleanly without aborting or faulting backing pages.
+        let (free_bitmaps, zeroed_bitmap) = Self::alloc_bitmaps(geometry, init_policy)?;
+        let dealloc =
+            crate::dealloc::ErasedDealloc::try_new(crate::dealloc::HeapDealloc::new(layout))
+                .map_err(|_| BuildError::OutOfMemory)?;
+
+        // SAFETY: layout has non-zero size and valid power-of-two alignment.
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        if ptr.is_null() {
+            return Err(BuildError::OutOfMemory);
+        }
+
+        if let Some(ps) = page_size {
+            crate::arena::prefault_region(ptr, total_size, ps);
+        }
+
+        let max_order = geometry.max_order();
+        Ok(Self {
+            ptr,
+            total_size,
+            dealloc_len: total_size,
+            min_block_size: geometry.min_block_size(),
+            max_order,
+            free_bitmaps,
+            nonempty_orders: AtomicUsize::new(1usize << max_order),
+            auto_spill,
+            cap_capacity: geometry.cap_capacity(),
+            init_policy,
+            metrics: MetricsState::new(total_size),
+            zeroed_bitmap,
+            meta: None,
+            dealloc,
+            #[cfg(feature = "async-alloc")]
+            wake_handle: waker,
+            #[cfg(feature = "async-alloc")]
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
+    /// Construct a buddy backing ring from caller-provisioned memory.
+    ///
+    /// Never prefaults caller memory. If metadata allocation fails, releases
+    /// `ptr..ptr+dealloc_len` via `dealloc` before returning `Err`.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `ptr..ptr+dealloc_len` is valid, exclusively owned,
+    /// satisfies `geometry.alignment()`, has `dealloc_len >= geometry.total_size()`,
+    /// and matches `dealloc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn new_raw_erased(
+        ptr: *mut u8,
+        dealloc_len: usize,
+        geometry: crate::geometry::BuddyGeometry,
+        auto_spill: bool,
+        init_policy: crate::arena::InitPolicy,
+        dealloc: crate::dealloc::ErasedDealloc,
+        meta: Option<Box<dyn core::any::Any + Send + Sync>>,
+        #[cfg(feature = "async-alloc")] waker: Option<crate::async_alloc::BuddyWakeHandle>,
+    ) -> Result<Self, BuildError> {
+        let total_size = geometry.total_size();
+        let min_block_size = geometry.min_block_size();
+        let max_order = geometry.max_order();
+
+        let (free_bitmaps, zeroed_bitmap) = match Self::alloc_bitmaps(geometry, init_policy) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // SAFETY: caller transferred ownership of `ptr..ptr+dealloc_len`
+                // and `dealloc`; release it rather than leaking on metadata OOM.
+                unsafe { dealloc.dealloc(ptr, dealloc_len) };
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            ptr,
+            total_size,
+            dealloc_len,
+            min_block_size,
+            max_order,
+            free_bitmaps,
+            nonempty_orders: AtomicUsize::new(1usize << max_order),
+            auto_spill,
+            cap_capacity: geometry.cap_capacity(),
+            init_policy,
+            metrics: MetricsState::new(total_size),
+            zeroed_bitmap,
+            meta,
+            dealloc,
+            #[cfg(feature = "async-alloc")]
+            wake_handle: waker,
+            #[cfg(feature = "async-alloc")]
+            waiting: AtomicUsize::new(0),
+        })
+    }
+
     pub(crate) fn block_size(&self, order: usize) -> usize {
         self.min_block_size << order
     }
 
-    pub(crate) fn release_block(&self, mut order: usize, mut block_idx: usize) {
+    pub(crate) fn order_for_request(&self, len: usize) -> Option<usize> {
+        // checked: len > usize::MAX/2 would panic in debug and wrap to 0 in
+        // release, and the wrapped 0 slips past the total_size guard.
+        let size = len.max(self.min_block_size).checked_next_power_of_two()?;
+        if size > self.total_size {
+            return None;
+        }
+        Some(size.trailing_zeros() as usize - self.min_block_size.trailing_zeros() as usize)
+    }
+
+    /// Claim a free block of order `>= target_order` using the summary bitmask
+    /// with full-scan fallback.
+    pub(crate) fn try_claim_block(&self, target_order: usize) -> Option<(usize, usize)> {
+        let summary = self.nonempty_orders.load(Ordering::Acquire);
+        self.try_claim_from_orders(target_order, Some(summary))
+            .or_else(|| self.try_claim_from_orders(target_order, None))
+    }
+
+    fn try_claim_from_orders(
+        &self,
+        target_order: usize,
+        summary: Option<usize>,
+    ) -> Option<(usize, usize)> {
+        for order in target_order..=self.max_order {
+            if let Some(bits) = summary
+                && bits & (1usize << order) == 0
+            {
+                continue;
+            }
+            if let Some(block_idx) = self.free_bitmaps[order].try_alloc() {
+                self.maybe_clear_summary(order);
+                return Some((order, block_idx));
+            }
+        }
+        None
+    }
+
+    /// Split a claimed block down to `target_order`, returning
+    /// `(final_order, final_block_idx, split_steps)`.
+    pub(crate) fn split_down_raw(
+        &self,
+        mut order: usize,
+        mut block_idx: usize,
+        target_order: usize,
+    ) -> (usize, usize, usize) {
+        let mut split_steps = 0usize;
+        while order > target_order {
+            let child_order = order - 1;
+            let left_child = block_idx * 2;
+            let right_child = left_child + 1;
+
+            self.mark_nonempty(child_order);
+            self.free_bitmaps[child_order].free(right_child);
+
+            order = child_order;
+            block_idx = left_child;
+            split_steps += 1;
+        }
+        (order, block_idx, split_steps)
+    }
+
+    /// Zero a freshly claimed buddy block if `InitPolicy::Zero` is enabled and
+    /// any of its order-0 sub-blocks has never been return-scrubbed.
+    ///
+    /// # Safety
+    ///
+    /// Caller must exclusively own `(order, block_idx)`.
+    pub(crate) unsafe fn zero_if_cold(&self, order: usize, block_idx: usize) {
+        if self.init_policy == crate::arena::InitPolicy::Zero
+            && let Some(ref zeroed_bm) = self.zeroed_bitmap
+        {
+            let order0_start = block_idx * (1 << order);
+            let order0_end = order0_start + (1 << order);
+            if !zeroed_bm.all_set_in_range(order0_start, order0_end) {
+                let block_size = self.block_size(order);
+                let offset = block_idx * block_size;
+                // SAFETY: caller exclusively owns this block; `offset + block_size <= total_size`.
+                unsafe {
+                    crate::arena::zeroize_region(self.ptr.add(offset), block_size);
+                }
+            }
+        }
+    }
+
+    /// Scrub a block on return if `InitPolicy::Zero` is enabled.
+    ///
+    /// # Safety
+    ///
+    /// Caller must exclusively own `(order, block_idx)` and must call this
+    /// before releasing the block back into `free_bitmaps`.
+    pub(crate) unsafe fn scrub_on_release(&self, order: usize, block_idx: usize) {
         if self.init_policy == crate::arena::InitPolicy::Zero {
             let block_size = self.block_size(order);
             let offset = block_idx * block_size;
@@ -974,7 +1119,16 @@ impl BuddyArenaInner {
                 zeroed_bm.set_range(order0_start, order0_end);
             }
         }
+    }
 
+    /// Publish `(order, block_idx)` back into `free_bitmaps` and coalesce with
+    /// free buddies upward, returning `(highest_order, coalesce_steps)`.
+    pub(crate) fn free_and_coalesce(
+        &self,
+        mut order: usize,
+        mut block_idx: usize,
+    ) -> (usize, usize) {
+        let mut coalesces = 0usize;
         loop {
             if order == self.max_order {
                 self.mark_nonempty(order);
@@ -997,12 +1151,25 @@ impl BuddyArenaInner {
             self.maybe_clear_summary(order);
             block_idx /= 2;
             order += 1;
-            self.metrics.record_coalesce();
+            coalesces += 1;
+        }
+        (order, coalesces)
+    }
+
+    pub(crate) fn release_block(&self, order: usize, block_idx: usize) {
+        // SAFETY: caller exclusively owns `(order, block_idx)` until
+        // `free_and_coalesce` publishes it below.
+        unsafe { self.scrub_on_release(order, block_idx) };
+        let (final_order, coalesces) = self.free_and_coalesce(order, block_idx);
+        if coalesces > 0 {
+            self.metrics.record_coalesces(coalesces);
         }
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &self.wake_handle {
-            wake_handle.wake(order);
+            wake_handle.wake(final_order);
         }
+        #[cfg(not(feature = "async-alloc"))]
+        let _ = final_order;
     }
 
     /// Sets the summary bit of `order`. The caller publishes a block of that
@@ -1029,13 +1196,18 @@ impl BuddyArenaInner {
         }
     }
 
-    fn largest_free_block(&self) -> usize {
+    pub(crate) fn largest_free_block(&self) -> usize {
         for order in (0..=self.max_order).rev() {
             if self.free_bitmaps[order].any_free() {
                 return self.block_size(order);
             }
         }
         0
+    }
+
+    #[inline]
+    pub(crate) fn ring_meta<M: 'static>(&self) -> Option<&M> {
+        self.meta.as_deref()?.downcast_ref::<M>()
     }
 }
 

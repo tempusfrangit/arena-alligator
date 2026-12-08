@@ -163,6 +163,7 @@ impl<W: BuddyWaiter> BuddyWakeOne for W {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct BuddyWakeHandle {
     inner: Arc<dyn BuddyWakeOne>,
 }

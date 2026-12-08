@@ -1025,7 +1025,6 @@ impl<R: ElasticRing> RingController<R> {
     /// using per-slot [`SlotEntrant`](crate::elastic::slot::SlotEntrant)
     /// guards, skipping any slot that concurrently transitions out of
     /// `Allocating`.
-    #[allow(dead_code)]
     pub(crate) fn fold_active<T: Copy>(
         &self,
         mut acc: T,
