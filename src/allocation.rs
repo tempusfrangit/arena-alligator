@@ -2,24 +2,25 @@ use crate::arena::ArenaInner;
 use crate::buddy::BuddyArenaInner;
 use crate::sync::Arc;
 
-pub(crate) enum ArenaRef {
-    Fixed(Arc<ArenaInner>),
-    Buddy(Arc<BuddyArenaInner>),
+pub(crate) enum Allocation {
+    Fixed {
+        inner: Arc<ArenaInner>,
+        slot_idx: usize,
+    },
+    Buddy {
+        inner: Arc<BuddyArenaInner>,
+        order: usize,
+        block_idx: usize,
+    },
 }
 
-impl Clone for ArenaRef {
-    fn clone(&self) -> Self {
-        match self {
-            ArenaRef::Fixed(arc) => ArenaRef::Fixed(arc.clone()),
-            ArenaRef::Buddy(arc) => ArenaRef::Buddy(arc.clone()),
-        }
-    }
-}
-
-impl ArenaRef {
-    pub(crate) fn release(&self, allocation: AllocationKind) {
-        match (self, allocation) {
-            (ArenaRef::Fixed(inner), AllocationKind::Fixed { slot_idx }) => {
+impl Allocation {
+    pub(crate) fn release(&self) {
+        match *self {
+            Self::Fixed {
+                ref inner,
+                slot_idx,
+            } => {
                 if inner.init_policy == crate::arena::InitPolicy::Zero {
                     let offset = slot_idx * inner.slot_capacity;
                     // SAFETY: slot is exclusively owned (not yet freed). ptr+offset is valid.
@@ -41,31 +42,45 @@ impl ArenaRef {
                     wake_handle.wake();
                 }
             }
-            (ArenaRef::Buddy(inner), AllocationKind::Buddy { order, block_idx }) => {
+            Self::Buddy {
+                ref inner,
+                order,
+                block_idx,
+            } => {
                 inner.metrics.record_free(inner.block_size(order));
                 inner.release_block(order, block_idx);
             }
-            _ => unreachable!("allocation kind must match owning arena"),
         }
     }
 
     pub(crate) fn record_frozen(&self) {
         match self {
-            ArenaRef::Fixed(inner) => inner.metrics.record_frozen(),
-            ArenaRef::Buddy(inner) => inner.metrics.record_frozen(),
+            Self::Fixed { inner, .. } => inner.metrics.record_frozen(),
+            Self::Buddy { inner, .. } => inner.metrics.record_frozen(),
         }
     }
 
     pub(crate) fn record_spill(&self) {
         match self {
-            ArenaRef::Fixed(inner) => inner.metrics.record_spill(),
-            ArenaRef::Buddy(inner) => inner.metrics.record_spill(),
+            Self::Fixed { inner, .. } => inner.metrics.record_spill(),
+            Self::Buddy { inner, .. } => inner.metrics.record_spill(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum AllocationKind {
-    Fixed { slot_idx: usize },
-    Buddy { order: usize, block_idx: usize },
+impl core::fmt::Debug for Allocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Fixed { slot_idx, .. } => {
+                f.debug_struct("Fixed").field("slot_idx", slot_idx).finish()
+            }
+            Self::Buddy {
+                order, block_idx, ..
+            } => f
+                .debug_struct("Buddy")
+                .field("order", order)
+                .field("block_idx", block_idx)
+                .finish(),
+        }
+    }
 }

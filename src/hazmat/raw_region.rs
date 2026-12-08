@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::BuddyArena;
 use crate::FixedArena;
-use crate::allocation::{AllocationKind, ArenaRef};
+use crate::allocation::Allocation;
 use crate::arena::InitPolicy;
 use crate::error::AllocError;
 use crate::handle::BufferHandle;
@@ -69,8 +69,10 @@ impl RawFixedArena {
         inner.metrics.record_alloc_success(inner.slot_capacity);
 
         Ok(RawRegion::new(
-            ArenaRef::Fixed(Arc::clone(inner)),
-            AllocationKind::Fixed { slot_idx },
+            Allocation::Fixed {
+                inner: Arc::clone(inner),
+                slot_idx,
+            },
             inner.ptr,
             offset,
             inner.slot_capacity,
@@ -156,8 +158,8 @@ impl RawBuddyArena {
         };
 
         Ok(RawRegion::new(
-            ArenaRef::Buddy(Arc::clone(inner)),
-            AllocationKind::Buddy {
+            Allocation::Buddy {
+                inner: Arc::clone(inner),
                 order: final_order,
                 block_idx: final_block_idx,
             },
@@ -219,8 +221,7 @@ impl core::error::Error for RawFreezeError {}
 /// `freeze` returns ordinary [`Bytes`]. Clones, slices, and extension
 /// traits on the result keep the backing allocation pinned.
 pub struct RawRegion {
-    owner: ManuallyDrop<ArenaRef>,
-    allocation: AllocationKind,
+    allocation: ManuallyDrop<Allocation>,
     ptr: *mut u8,
     offset: usize,
     capacity: usize,
@@ -233,15 +234,13 @@ unsafe impl Send for RawRegion {}
 
 impl RawRegion {
     pub(crate) fn new(
-        owner: ArenaRef,
-        allocation: AllocationKind,
+        allocation: Allocation,
         ptr: *mut u8,
         offset: usize,
         capacity: usize,
     ) -> Self {
         Self {
-            owner: ManuallyDrop::new(owner),
-            allocation,
+            allocation: ManuallyDrop::new(allocation),
             ptr,
             offset,
             capacity,
@@ -314,7 +313,7 @@ impl RawRegion {
             });
         }
 
-        self.owner.record_frozen();
+        self.allocation.record_frozen();
         if range.start == range.end {
             // Release (and scrub under InitPolicy::Zero) immediately instead
             // of pinning the slot or block behind an empty Bytes.
@@ -323,15 +322,14 @@ impl RawRegion {
         }
 
         // SAFETY: owner is valid and taken exactly once during freeze.
-        let owner = unsafe { ManuallyDrop::take(&mut self.owner) };
-        let allocation = self.allocation;
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let ptr = self.ptr;
         let offset = self.offset + range.start;
         let len = range.end - range.start;
 
         core::mem::forget(self);
 
-        let handle = BufferHandle::new(owner, allocation, ptr, offset, len);
+        let handle = BufferHandle::new(allocation, ptr, offset, len);
         Ok(Bytes::from_owner(handle))
     }
 }
@@ -339,7 +337,7 @@ impl RawRegion {
 impl fmt::Debug for RawRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawRegion")
-            .field("allocation", &self.allocation)
+            .field("allocation", &*self.allocation)
             .field("offset", &self.offset)
             .field("capacity", &self.capacity)
             .finish()
@@ -348,9 +346,9 @@ impl fmt::Debug for RawRegion {
 
 impl Drop for RawRegion {
     fn drop(&mut self) {
-        self.owner.release(self.allocation);
-        // SAFETY: owner is valid unless taken during freeze (which forgets self).
-        unsafe { ManuallyDrop::drop(&mut self.owner) };
+        // SAFETY: freeze forgets the region after moving its allocation.
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
+        allocation.release();
     }
 }
 

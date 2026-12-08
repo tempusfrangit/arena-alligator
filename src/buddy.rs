@@ -232,12 +232,14 @@ impl BuddyArena {
             block_size
         };
 
-        Ok(Buffer::new_buddy(
-            crate::allocation::ArenaRef::Buddy(self.inner.clone()),
+        Ok(Buffer::new(
+            crate::allocation::Allocation::Buddy {
+                inner: self.inner.clone(),
+                order: final_order,
+                block_idx: final_block_idx,
+            },
             self.inner.ptr,
             self.inner.auto_spill,
-            final_order,
-            final_block_idx,
             offset,
             user_capacity,
         ))

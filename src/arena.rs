@@ -463,11 +463,13 @@ impl FixedArena {
             .metrics
             .record_alloc_success(self.inner.slot_capacity);
 
-        Ok(Buffer::new_fixed(
-            crate::allocation::ArenaRef::Fixed(self.inner.clone()),
+        Ok(Buffer::new(
+            crate::allocation::Allocation::Fixed {
+                inner: self.inner.clone(),
+                slot_idx,
+            },
             self.inner.ptr,
             self.inner.auto_spill,
-            slot_idx,
             offset,
             self.inner.slot_capacity,
         ))

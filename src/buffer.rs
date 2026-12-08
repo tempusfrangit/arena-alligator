@@ -4,7 +4,7 @@ use core::mem::ManuallyDrop;
 use bytes::buf::UninitSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::allocation::{AllocationKind, ArenaRef};
+use crate::allocation::Allocation;
 use crate::error::BufferFullError;
 use crate::handle::BufferHandle;
 
@@ -19,8 +19,7 @@ use crate::handle::BufferHandle;
 ///
 /// Dropping without freezing returns the slot to the arena.
 pub struct Buffer {
-    pub(crate) owner: ManuallyDrop<ArenaRef>,
-    pub(crate) allocation: AllocationKind,
+    allocation: ManuallyDrop<Allocation>,
     pub(crate) ptr: *mut u8,
     pub(crate) auto_spill: bool,
     pub(crate) offset: usize,
@@ -36,39 +35,15 @@ pub struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    pub(crate) fn new_fixed(
-        owner: ArenaRef,
+    pub(crate) fn new(
+        allocation: Allocation,
         ptr: *mut u8,
         auto_spill: bool,
-        slot_idx: usize,
         offset: usize,
         capacity: usize,
     ) -> Self {
         Self {
-            owner: ManuallyDrop::new(owner),
-            allocation: AllocationKind::Fixed { slot_idx },
-            ptr,
-            auto_spill,
-            offset,
-            capacity,
-            len: 0,
-            released: false,
-            spilled: None,
-        }
-    }
-
-    pub(crate) fn new_buddy(
-        owner: ArenaRef,
-        ptr: *mut u8,
-        auto_spill: bool,
-        order: usize,
-        block_idx: usize,
-        offset: usize,
-        capacity: usize,
-    ) -> Self {
-        Self {
-            owner: ManuallyDrop::new(owner),
-            allocation: AllocationKind::Buddy { order, block_idx },
+            allocation: ManuallyDrop::new(allocation),
             ptr,
             auto_spill,
             offset,
@@ -159,7 +134,7 @@ impl Buffer {
             return spilled.freeze();
         }
 
-        self.owner.record_frozen();
+        self.allocation.record_frozen();
         if self.len == 0 {
             // Release the slot immediately rather than pinning arena capacity
             // behind an empty Bytes handle.
@@ -169,14 +144,13 @@ impl Buffer {
 
         let ptr = self.ptr;
         // SAFETY: owner is valid and taken exactly once during freeze.
-        let owner = unsafe { ManuallyDrop::take(&mut self.owner) };
-        let allocation = self.allocation;
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let offset = self.offset;
         let len = self.len;
 
         core::mem::forget(self);
 
-        let handle = BufferHandle::new(owner, allocation, ptr, offset, len);
+        let handle = BufferHandle::new(allocation, ptr, offset, len);
         Bytes::from_owner(handle)
     }
 
@@ -195,8 +169,8 @@ impl Buffer {
         let src = unsafe { core::slice::from_raw_parts(self.ptr.add(self.offset), self.len) };
         buffer.extend_from_slice(src);
 
-        self.owner.record_spill();
-        self.owner.release(self.allocation);
+        self.allocation.record_spill();
+        self.allocation.release();
         self.released = true;
 
         self.spilled = Some(buffer);
@@ -206,7 +180,7 @@ impl Buffer {
 impl fmt::Debug for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Buffer")
-            .field("allocation", &self.allocation)
+            .field("allocation", &*self.allocation)
             .field("offset", &self.offset)
             .field("capacity", &self.capacity)
             .field("len", &self.len)
@@ -216,11 +190,11 @@ impl fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // SAFETY: freeze forgets the buffer after moving its allocation.
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         if !self.released {
-            self.owner.release(self.allocation);
+            allocation.release();
         }
-        // SAFETY: owner is valid unless taken during freeze.
-        unsafe { ManuallyDrop::drop(&mut self.owner) };
     }
 }
 
