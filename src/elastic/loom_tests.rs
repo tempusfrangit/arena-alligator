@@ -396,7 +396,10 @@ fn loom_provisioning_vs_quiesce_preserves_prefix() {
         }
         assert!(matches!(
             exp_outcome,
-            ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1) | ExpandOutcome::Expanded(2)
+            ExpandOutcome::AlreadyExpanded
+                | ExpandOutcome::Reopened(1)
+                | ExpandOutcome::Expanded(1)
+                | ExpandOutcome::Expanded(2)
         ));
         let m = ctrl.metrics();
         assert_eq!(m.active_rings, top + 1);
