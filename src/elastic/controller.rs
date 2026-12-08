@@ -647,6 +647,7 @@ impl<R: ElasticRing> RingController<R> {
     /// pure read-only relaxed load when no backoff is active.
     #[inline]
     pub(crate) fn note_alloc_attempt(&self) -> bool {
+        let _ = saturating_dec(&self.counters.provision_backoff_remaining.0);
         saturating_dec(&self.counters.backoff_remaining.0) > 0
     }
 
@@ -739,10 +740,19 @@ impl<R: ElasticRing> RingController<R> {
         };
         // Lock-free provider-failure backoff: if the previous provisioning
         // attempt failed, suppress repeated provider calls on an `Empty` slot
-        // for `expand_backoff_ops` expansion attempts (both `Threshold` and
-        // `FullAt`) while still permitting O(1) reopen of a `Quiescing` ring.
+        // while `provision_backoff_remaining > 0` (counted down on every
+        // `note_alloc_attempt`), EXCEPT on a `FullAt` request against an empty
+        // arena (`total_live() == 0`) so a parked higher-order waiter or sync
+        // caller after a transient failure recovers immediately once active
+        // rings drain. O(1) reopen of a `Quiescing` ring is never suppressed.
         if self.slots[fast_target].state() == RingState::Empty
-            && saturating_dec(&self.counters.provision_backoff_remaining.0) > 0
+            && self
+                .counters
+                .provision_backoff_remaining
+                .0
+                .load(Ordering::Relaxed)
+                > 0
+            && !(matches!(reason, ExpandReason::FullAt { .. }) && self.total_live() == 0)
         {
             return ExpandOutcome::NotNeeded;
         }

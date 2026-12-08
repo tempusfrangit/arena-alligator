@@ -114,12 +114,16 @@ impl ElasticPolicy {
         self
     }
 
-    /// Set the post-drop expansion backoff window in allocation attempts.
+    /// Set the post-drop and post-failure expansion backoff window in
+    /// allocation attempts.
     ///
     /// After a ring drops (`Quiescing -> Empty`), preemptive expansion at
     /// `expand_threshold_bps` is suppressed for this many allocations unless
     /// utilization reaches `burst_override_bps` or active rings are full.
-    /// `0` disables backoff.
+    /// After a ring provisioning failure, repeated provider calls against an
+    /// `Empty` slot are also suppressed for this many allocations while live
+    /// allocations remain (bypassed on `FullAt` once the arena is empty).
+    /// `0` disables both drop backoff and provider-failure backoff.
     pub const fn expand_backoff_ops(mut self, ops: usize) -> Self {
         self.expand_backoff_ops = ops;
         self
