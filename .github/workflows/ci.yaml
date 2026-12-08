@@ -64,6 +64,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo nextest run
       - run: cargo nextest run --all-features
+      - run: cargo nextest run --all-features --release
       - run: cargo nextest run --no-default-features
       - run: cargo test --all-features --doc
 
