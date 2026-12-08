@@ -125,13 +125,12 @@ impl Allocation {
                 }));
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &r.inner.wake_handle {
-                    // When `expansion_coefficient > 1.0`, higher-order waiters
-                    // parked after a transient expansion failure cannot be
-                    // woken by lower-order ring frees alone. While more rings
-                    // can still be opened, widen the wake to `global_max_order`
-                    // so a recovered provider can satisfy those waiters.
-                    let wake_order = if r.global_max_order > r.inner.max_order && ring.can_expand()
-                    {
+                    // Higher-order waiters parked after a transient expansion
+                    // failure (on either equal-sized or scaled rings) cannot be
+                    // woken by smaller-order frees alone. While more rings can
+                    // still open, widen the wake to `global_max_order` so a
+                    // recovered provider can satisfy those waiters.
+                    let wake_order = if final_order < r.global_max_order && ring.can_expand() {
                         r.global_max_order
                     } else {
                         final_order

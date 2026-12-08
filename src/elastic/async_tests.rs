@@ -1753,3 +1753,59 @@ async fn scaled_buddy_recovers_after_transient_failure_with_default_backoff() {
     drop(buf);
     assert_eq!(arena.metrics().bytes_live, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equal_sized_buddy_waiter_wakes_after_transient_provider_failure() {
+    let fail_ring1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_cb = Arc::clone(&fail_ring1);
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        if spec.ring_index == 1 && fail_cb.load(Ordering::SeqCst) {
+            return Err(BuildError::OutOfMemory);
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    // Two equal-sized 1 KiB rings (`expansion_coefficient = 1.0`), 256B min block.
+    let geo = BuddyGeometry::exact(nz(1024), nz(256)).unwrap();
+    let arena = unsafe {
+        ElasticBuddyArena::builder(geo, nz(2))
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async()
+    .unwrap();
+
+    // Fragment ring 0 with two 256B blocks; a 1 KiB request fails ring 1
+    // expansion transiently and parks on order 2.
+    let pin_a = arena.allocate(nz(256)).unwrap();
+    let pin_b = arena.allocate(nz(256)).unwrap();
+    let wait_arena = arena.clone();
+    let waiter = tokio::spawn(async move { wait_arena.allocate_async(nz(1024)).await.unwrap() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arena.waiting().load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Provider recovers; freeing one 256B block while the other stays pinned
+    // must still wake the parked 1 KiB waiter so it expands ring 1 and succeeds.
+    fail_ring1.store(false, Ordering::SeqCst);
+    drop(pin_a);
+
+    let buf = timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("equal-sized buddy waiter stranded after provider recovery")
+        .unwrap();
+    assert_eq!(buf.capacity(), 1024);
+    drop((buf, pin_b));
+    assert_eq!(arena.metrics().bytes_live, 0);
+}
