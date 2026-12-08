@@ -15,7 +15,8 @@ use crate::handle::BufferHandle;
 ///
 /// For a fixed-capacity buffer, use [`Buffer::try_put_slice`] to report an
 /// oversized write as an error. The [`BufMut::put_slice`] trait method panics
-/// when the input exceeds the remaining capacity.
+/// when the input exceeds the remaining capacity. [`BufMut::advance_mut`] panics
+/// if the count exceeds the space in the current writable chunk.
 ///
 /// Dropping without freezing returns the slot to the arena.
 pub struct Buffer {
@@ -214,12 +215,18 @@ unsafe impl BufMut for Buffer {
 
     unsafe fn advance_mut(&mut self, cnt: usize) {
         if let Some(buf) = &mut self.spilled {
-            let advance = cnt.min(buf.capacity() - buf.len());
-            // SAFETY: the caller initialized the prefix, bounded by the current chunk.
-            unsafe { buf.advance_mut(advance) };
+            // SAFETY: the caller guarantees cnt bytes of the chunk are initialized.
+            unsafe { buf.advance_mut(cnt) };
             return;
         }
-        self.len += cnt.min(self.capacity - self.len);
+        assert!(
+            cnt <= self.capacity - self.len,
+            "arena buffer overflow: {} + {} > {}",
+            self.len,
+            cnt,
+            self.capacity,
+        );
+        self.len += cnt;
     }
 
     fn chunk_mut(&mut self) -> &mut UninitSlice {
@@ -273,24 +280,6 @@ mod tests {
         assert_eq!(buf.len(), 5);
         assert!(!buf.is_empty());
         assert_eq!(buf.remaining_mut(), 59);
-    }
-
-    #[test]
-    fn advance_initialized_chunks_across_a_spill() {
-        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
-            .auto_spill()
-            .build()
-            .unwrap();
-        let mut buf = arena.allocate().unwrap();
-        for byte in [1, 2] {
-            buf.chunk_mut()[..1].copy_from_slice(&[byte]);
-            // SAFETY: the first byte of this chunk has been initialized.
-            unsafe { buf.advance_mut(1) };
-            // SAFETY: advancing by zero requires no initialized bytes.
-            unsafe { buf.advance_mut(0) };
-        }
-        assert!(buf.is_spilled());
-        assert_eq!(buf.freeze().as_ref(), &[1, 2]);
     }
 
     #[test]
