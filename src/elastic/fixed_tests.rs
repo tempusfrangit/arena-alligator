@@ -1016,3 +1016,59 @@ fn provider_failure_records_metric_and_backs_off_preemptive_expand() {
     assert_eq!(arena.metrics().provision_failures, 1);
     held.clear();
 }
+
+#[test]
+fn full_arena_failing_provider_backs_off_retry_storm() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let provider = move |spec: RingSpec| -> Result<RingRegion<HeapDealloc>, ()> {
+        if spec.ring_index == 1 {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            return Err(());
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        let nn = NonNull::new(ptr).ok_or(())?;
+        Ok(RingRegion {
+            ptr: nn,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    let arena = unsafe {
+        ElasticFixedArena::with_slot_capacity(nz(2), nz(64), nz(2))
+            .policy(ElasticPolicy::new().placement(PlacementPolicy::FirstFit))
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+            .build()
+            .unwrap()
+    };
+
+    let b0 = arena.allocate().unwrap();
+    let mut b1 = arena.allocate().unwrap();
+    // 1,000 allocations on a full arena must back off instead of calling the
+    // failing provider 1,000 times.
+    for _ in 0..1_000 {
+        assert_eq!(arena.allocate().unwrap_err(), AllocError::ArenaFull);
+    }
+    let after_full = calls.load(Ordering::SeqCst);
+    assert!(
+        after_full <= 5,
+        "expected <= 5 provider calls on 1000 full allocs, got {after_full}"
+    );
+
+    // 1,000 free-one, allocate-one cycles must also stay backed off.
+    for _ in 0..1_000 {
+        drop(b1);
+        b1 = arena.allocate().unwrap();
+    }
+    let total_calls = calls.load(Ordering::SeqCst);
+    assert!(
+        total_calls <= 10,
+        "expected <= 10 total provider calls across 2000 cycles, got {total_calls}"
+    );
+    assert_eq!(arena.metrics().provision_failures, total_calls as u64);
+    drop((b0, b1));
+}

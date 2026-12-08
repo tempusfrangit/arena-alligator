@@ -303,7 +303,6 @@ impl<R: ElasticRing> ManagedRing<R> {
 
     /// Returns `true` when at least one expansion ring (`alloc_top >= 1`) is
     /// currently `Allocating` and therefore eligible to quiesce.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn has_quiesce_candidate(&self) -> bool {
         self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) > 0
