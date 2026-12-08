@@ -116,8 +116,10 @@ fn loom_reopen_vs_last_drop_race() {
         let t2 = thread::spawn(move || {
             ctrl_t.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
                 prov_t.fetch_add(1, Ordering::Relaxed);
-                // After `Weak::upgrade() -> None` + Acquire fence, the dead
-                // generation's `live.sub(1)` MUST be visible here (`live == 0`).
+                // Slot reuse is gated on `slot_teardown_done`, so the prior
+                // generation's `ModelRing::drop` (`drops == 1`) and `live == 0`
+                // MUST both be visible before provisioning a replacement ring.
+                assert_eq!(drops_t.load(Ordering::Relaxed), 1);
                 assert_eq!(live.load(), 0);
                 Ok(ModelRing::new(10, live, Arc::clone(&drops_t)))
             })
@@ -126,13 +128,12 @@ fn loom_reopen_vs_last_drop_race() {
         t1.join().unwrap();
         let outcome = t2.join().unwrap();
 
-        let m = ctrl.metrics();
-        assert_eq!(m.active_rings, 2);
-        assert_eq!(m.quiescing_rings, 0);
-        assert_eq!(ctrl.slot_state(1), RingState::Allocating);
-
         match outcome {
             ExpandOutcome::Reopened(1) => {
+                let m = ctrl.metrics();
+                assert_eq!(m.active_rings, 2);
+                assert_eq!(m.quiescing_rings, 0);
+                assert_eq!(ctrl.slot_state(1), RingState::Allocating);
                 assert_eq!(provision_calls.load(Ordering::Relaxed), 0);
                 assert_eq!(drops.load(Ordering::Relaxed), 0);
                 assert_eq!(m.reopens, 1);
@@ -140,9 +141,31 @@ fn loom_reopen_vs_last_drop_race() {
                 assert_eq!(m.drops, 0);
             }
             ExpandOutcome::Expanded(1) => {
+                let m = ctrl.metrics();
+                assert_eq!(m.active_rings, 2);
+                assert_eq!(m.quiescing_rings, 0);
+                assert_eq!(ctrl.slot_state(1), RingState::Allocating);
                 assert_eq!(provision_calls.load(Ordering::Relaxed), 1);
                 assert_eq!(drops.load(Ordering::Relaxed), 1);
                 assert_eq!(m.reopens, 0);
+                assert_eq!(m.expansions, 2);
+                assert_eq!(m.drops, 1);
+            }
+            ExpandOutcome::Draining => {
+                assert_eq!(provision_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+                // Once `t1` has completed `ModelRing::drop` + `RingDropHook`,
+                // retrying expansion provisions slot 1 cleanly.
+                let retry =
+                    ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                        assert_eq!(drops.load(Ordering::Relaxed), 1);
+                        assert_eq!(live.load(), 0);
+                        Ok(ModelRing::new(10, live, Arc::clone(&drops)))
+                    });
+                assert_eq!(retry, ExpandOutcome::Expanded(1));
+                let m = ctrl.metrics();
+                assert_eq!(m.active_rings, 2);
+                assert_eq!(m.quiescing_rings, 0);
                 assert_eq!(m.expansions, 2);
                 assert_eq!(m.drops, 1);
             }
@@ -438,28 +461,114 @@ fn loom_out_of_order_drain_and_reexpand() {
 
         let t2 = thread::spawn(move || {
             let o1 = c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                assert_eq!(
+                    d_exp.load(Ordering::Relaxed),
+                    1,
+                    "slot 1 reused before prior ring 1 destructor finished"
+                );
                 Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
             });
-            let o2 = c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
-                Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
-            });
+            let o2 = if matches!(o1, ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1)) {
+                Some(
+                    c_exp.try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
+                        Ok(ModelRing::new(10, live, Arc::clone(&d_exp)))
+                    }),
+                )
+            } else {
+                None
+            };
             (o1, o2)
         });
 
         t1.join().unwrap();
         let (o1, o2) = t2.join().unwrap();
 
-        assert!(matches!(
-            o1,
-            ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1)
-        ));
-        assert_eq!(o2, ExpandOutcome::Reopened(2));
+        match o1 {
+            ExpandOutcome::Reopened(1) | ExpandOutcome::Expanded(1) => {
+                assert_eq!(o2, Some(ExpandOutcome::Reopened(2)));
+            }
+            ExpandOutcome::Draining => {
+                assert_eq!(o2, None);
+                let retry1 =
+                    ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                        assert_eq!(drops.load(Ordering::Relaxed), 1);
+                        Ok(ModelRing::new(10, live, Arc::clone(&drops)))
+                    });
+                assert_eq!(retry1, ExpandOutcome::Expanded(1));
+                let retry2 = ctrl
+                    .try_expand::<()>(ExpandReason::FullAt { observed_top: 1 }, |_, live| {
+                        Ok(ModelRing::new(10, live, Arc::clone(&drops)))
+                    });
+                assert_eq!(retry2, ExpandOutcome::Reopened(2));
+            }
+            other => panic!("unexpected o1 outcome: {other:?}"),
+        }
         assert_eq!(ctrl.alloc_top(), 2);
         let m = ctrl.metrics();
         assert_eq!(m.active_rings, 3);
         assert_eq!(m.quiescing_rings, 0);
+        assert_eq!(m.live_capacity, 30);
         assert_eq!(m.expansions - m.drops + 1, 3);
 
         drop(pin2);
+    });
+}
+
+/// Race: `RingController::metrics()` reading `live_capacity` concurrently with
+/// a `Quiescing -> Allocating` reopen of ring 1.
+#[test]
+fn loom_metrics_live_capacity_never_dips_across_reopen() {
+    loom::model(|| {
+        let (ctrl, drops) = new_ctrl(&[10, 10]);
+
+        assert_eq!(
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                Ok(ModelRing::new(10, live, Arc::clone(&drops)))
+            }),
+            ExpandOutcome::Expanded(1)
+        );
+        let pin1 = ctrl
+            .probe_alloc(|managed| {
+                if managed.slot_idx() == 1 {
+                    managed.ring().live.add(1);
+                    Some(Pin {
+                        ring: managed.clone(),
+                        units: 1,
+                    })
+                } else {
+                    None
+                }
+            })
+            .expect("pinned ring 1");
+        assert_eq!(ctrl.maybe_quiesce(), 1);
+        assert_eq!(ctrl.metrics().live_capacity, 20);
+
+        let c1 = Arc::clone(&ctrl);
+        let d1 = Arc::clone(&drops);
+        let t1 = thread::spawn(move || {
+            let outcome = c1
+                .try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                    Ok(ModelRing::new(10, live, Arc::clone(&d1)))
+                });
+            assert_eq!(outcome, ExpandOutcome::Reopened(1));
+        });
+
+        let c2 = Arc::clone(&ctrl);
+        let t2 = thread::spawn(move || {
+            let m = c2.metrics();
+            assert_eq!(
+                m.live_capacity, 20,
+                "live_capacity under-reported during reopen: {m:?}"
+            );
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(ctrl.maybe_quiesce(), 1);
+        drop(pin1);
+        let final_m = ctrl.metrics();
+        assert_eq!(final_m.live_capacity, 10);
+        assert_eq!(final_m.drops, 1);
     });
 }

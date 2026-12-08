@@ -92,6 +92,19 @@ enum SlotStorage<R> {
     Quiescing(RingWeak<R>),
 }
 
+/// Outcome of attempting to reopen or reclaim a `Quiescing` [`RingSlot`].
+pub(crate) enum ReopenOutcome<R> {
+    /// The draining ring was still alive and transitioned `Quiescing -> Allocating`.
+    Reopened(RingArc<R>),
+    /// The draining ring dropped AND its backing deallocation completed; the
+    /// slot cleared its dead `Weak` and transitioned `Quiescing -> Provisioning`.
+    BeginProvisioning,
+    /// The draining ring's strong count reached zero, but its destructor
+    /// (`Dealloc::dealloc`) has not finished yet; slot remains `Quiescing` so
+    /// `max_rings` cannot be exceeded concurrently.
+    Deallocating,
+}
+
 /// One slot in the fixed-size ring table (`0..max_rings`).
 pub(crate) struct RingSlot<R> {
     state: CacheAligned<AtomicUsize>,
@@ -139,6 +152,10 @@ impl<R> RingSlot<R> {
         let mut cur = self.state.0.load(Ordering::Relaxed);
         loop {
             if (cur & STATE_MASK) != STATE_ALLOCATING {
+                // Synchronize with `quiesce()`'s `AcqRel` transition so the
+                // caller observes the preceding `alloc_top` decrement and any
+                // frees that triggered contraction before deciding `ArenaFull`.
+                fence(Ordering::Acquire);
                 return None;
             }
             let next = cur.checked_add(ENTRANT_UNIT)?;
@@ -167,22 +184,26 @@ impl<R> RingSlot<R> {
     /// Attempt to re-open a `Quiescing` slot via `Weak::upgrade()`.
     ///
     /// - If the draining ring is still alive, transitions `Quiescing ->
-    ///   Allocating` and returns `Ok(arc)`.
-    /// - If the draining ring already dropped, issues an `Acquire` fence to
-    ///   synchronize with the dead generation's final `RingArc::drop`
-    ///   `Release` before the slot's `RingLiveCounter` is reused, clears the
-    ///   dead `Weak`, transitions `Quiescing -> Provisioning`, and returns
-    ///   `Err(())`.
+    ///   Allocating` and returns [`ReopenOutcome::Reopened`].
+    /// - If the draining ring's strong count reached zero and
+    ///   `is_teardown_done()` returns `true` (confirming `Dealloc::dealloc`
+    ///   completed), clears the dead `Weak`, transitions `Quiescing ->
+    ///   Provisioning`, and returns [`ReopenOutcome::BeginProvisioning`].
+    /// - If the draining ring's strong count reached zero while `Dealloc` is
+    ///   still running (`is_teardown_done()` returns `false`), leaves the slot
+    ///   in `Quiescing` and returns [`ReopenOutcome::Deallocating`] so
+    ///   `max_rings` cannot be exceeded concurrently.
     pub(crate) fn reopen_or_begin_provisioning(
         &self,
         _guard: &TransitionGuard<'_>,
-    ) -> Result<RingArc<R>, ()> {
+        is_teardown_done: impl FnOnce() -> bool,
+    ) -> ReopenOutcome<R> {
         let prev = self.state.0.load(Ordering::Acquire);
         assert_eq!(prev, STATE_QUIESCING, "slot must be Quiescing to reopen");
 
         // SAFETY: `TransitionGuard` is held and state is QUIESCING with 0
         // entrants (guaranteed by `quiesce()` waiting for entrants == 0).
-        let upgraded = self.storage.with_mut(|ptr| unsafe {
+        let outcome = self.storage.with_mut(|ptr| unsafe {
             let storage = &mut *ptr;
             let upgraded = match storage {
                 SlotStorage::Quiescing(weak) => weak.upgrade(),
@@ -192,32 +213,35 @@ impl<R> RingSlot<R> {
                 Some(arc) => {
                     let cloned = arc.clone();
                     *storage = SlotStorage::Allocating(arc);
-                    Ok(cloned)
+                    ReopenOutcome::Reopened(cloned)
                 }
                 None => {
-                    // `Weak::upgrade()` returns `None` on a Relaxed load of
-                    // `strong == 0`. Establish happens-after with the final
-                    // `RingArc::drop`'s Release `fetch_sub(1)` so all live
-                    // counter decrements of the dead ring generation are
-                    // visible before this slot's `RingLiveCounter` is reused.
+                    if !is_teardown_done() {
+                        return ReopenOutcome::Deallocating;
+                    }
+                    // `is_teardown_done()` observed `RingDropHook::drop`'s
+                    // Release/SeqCst store, establishing happens-after with
+                    // `R::drop` (`Dealloc`) and all prior `RingLiveCounter`
+                    // decrements of the dead ring generation.
                     fence(Ordering::Acquire);
                     *storage = SlotStorage::Empty;
-                    Err(())
+                    ReopenOutcome::BeginProvisioning
                 }
             }
         });
 
-        match upgraded {
-            Ok(arc) => {
+        match outcome {
+            ReopenOutcome::Reopened(arc) => {
                 // Release publishes `SlotStorage::Allocating` to future
                 // `enter()` Acquire CASes.
                 self.state.0.store(STATE_ALLOCATING, Ordering::Release);
-                Ok(arc)
+                ReopenOutcome::Reopened(arc)
             }
-            Err(()) => {
+            ReopenOutcome::BeginProvisioning => {
                 self.state.0.store(STATE_PROVISIONING, Ordering::Release);
-                Err(())
+                ReopenOutcome::BeginProvisioning
             }
+            ReopenOutcome::Deallocating => ReopenOutcome::Deallocating,
         }
     }
 
