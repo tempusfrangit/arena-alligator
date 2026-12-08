@@ -283,6 +283,24 @@ mod tests {
     }
 
     #[test]
+    fn advance_initialized_chunks_across_a_spill() {
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build()
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        for byte in [1, 2] {
+            buf.chunk_mut()[..1].copy_from_slice(&[byte]);
+            // SAFETY: the first byte of this chunk has been initialized.
+            unsafe { buf.advance_mut(1) };
+            // SAFETY: advancing by zero requires no initialized bytes.
+            unsafe { buf.advance_mut(0) };
+        }
+        assert!(buf.is_spilled());
+        assert_eq!(buf.freeze().as_ref(), &[1, 2]);
+    }
+
+    #[test]
     fn put_slice_fills_exactly() {
         let arena = FixedArena::with_slot_capacity(
             NonZeroUsize::new(1).unwrap(),
