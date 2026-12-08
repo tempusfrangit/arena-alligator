@@ -433,16 +433,18 @@ impl<R: ElasticRing> RingController<R> {
         #[cfg(feature = "async-alloc")] teardown_wake: Option<TeardownWake>,
         base_ring_builder: impl FnOnce(RingLiveCounter) -> R,
     ) -> Self {
-        assert!(!capacities.is_empty(), "max_rings must be at least 1");
-        assert_eq!(policy.validate(), Ok(()), "elastic policy must be valid");
+        debug_assert!(!capacities.is_empty(), "max_rings must be at least 1");
+        debug_assert_eq!(policy.validate(), Ok(()), "elastic policy must be valid");
 
         let max_rings = capacities.len();
         let mut prefix_cap = Vec::with_capacity(max_rings);
         let mut sum: usize = 0;
         for &cap in capacities.iter() {
-            sum = sum
-                .checked_add(cap)
-                .expect("pre-validated ring capacities must not overflow usize");
+            debug_assert!(
+                sum.checked_add(cap).is_some(),
+                "pre-validated ring capacities must not overflow usize"
+            );
+            sum = sum.saturating_add(cap);
             prefix_cap.push(sum);
         }
 
@@ -460,7 +462,7 @@ impl<R: ElasticRing> RingController<R> {
         }
 
         let base_ring = base_ring_builder(slot_live[0].clone());
-        assert_eq!(
+        debug_assert_eq!(
             base_ring.capacity(),
             capacities[0],
             "base ring capacity must match pre-validated geometry"
@@ -570,7 +572,7 @@ impl<R: ElasticRing> RingController<R> {
             let top = self.alloc_top.0.load(Ordering::Acquire);
             if top == 0 {
                 if let Some(entrant) = self.slots[0].enter()
-                    && let Some(val) = entrant.with_ring(&mut f)
+                    && let Some(Some(val)) = entrant.with_ring(&mut f)
                 {
                     return Ok(val);
                 }
@@ -588,7 +590,7 @@ impl<R: ElasticRing> RingController<R> {
             for offset in 0..count {
                 let idx = (start + offset) % count;
                 if let Some(entrant) = self.slots[idx].enter() {
-                    if let Some(val) = entrant.with_ring(&mut f) {
+                    if let Some(Some(val)) = entrant.with_ring(&mut f) {
                         return Ok(val);
                     }
                 } else {
@@ -693,7 +695,11 @@ impl<R: ElasticRing> RingController<R> {
                     target
                 }
                 RingState::Allocating => {
-                    unreachable!("slot alloc_top + 1 cannot be Allocating under TransitionGuard")
+                    debug_assert!(
+                        false,
+                        "slot alloc_top + 1 cannot be Allocating under TransitionGuard"
+                    );
+                    return ExpandOutcome::AlreadyExpanded;
                 }
             }
         };
@@ -707,7 +713,7 @@ impl<R: ElasticRing> RingController<R> {
             Ok(ring) => ring,
             Err(err) => return ExpandOutcome::ProvisionFailed(err),
         };
-        assert_eq!(
+        debug_assert_eq!(
             ring.capacity(),
             self.capacities[target],
             "provisioned ring capacity must match pre-validated geometry"
@@ -731,7 +737,7 @@ impl<R: ElasticRing> RingController<R> {
             self.provisioning_contention.store(false, Ordering::Relaxed);
             // `quiesce()` refuses to quiesce `alloc_top` while `alloc_top + 1`
             // is `Provisioning`, so `target == alloc_top + 1` is invariant.
-            assert_eq!(self.alloc_top.0.load(Ordering::Acquire) + 1, target);
+            debug_assert_eq!(self.alloc_top.0.load(Ordering::Acquire) + 1, target);
             self.slots[target].finish_provisioning(managed, &guard);
             self.counters
                 .live_capacity
@@ -856,7 +862,7 @@ impl<R: ElasticRing> RingController<R> {
         // Remove `k` from the active prefix first so new probes stop targeting
         // it, then quiesce slot `k` (waiting for any active entrants to exit).
         self.alloc_top.0.store(k - 1, Ordering::Release);
-        let arc = self.slots[k].quiesce(&guard);
+        let arc = self.slots[k].quiesce(&guard)?;
         arc.drop_hook.quiesced.store(true, Ordering::Release);
         Some((k, arc))
     }
@@ -865,15 +871,17 @@ impl<R: ElasticRing> RingController<R> {
     /// using per-slot [`SlotEntrant`](crate::elastic::slot::SlotEntrant)
     /// guards, skipping any slot that concurrently transitions out of
     /// `Allocating`.
-    pub(crate) fn fold_active<T>(
+    pub(crate) fn fold_active<T: Copy>(
         &self,
         mut acc: T,
         mut f: impl FnMut(T, &RingArc<ManagedRing<R>>) -> T,
     ) -> T {
         let top = self.alloc_top.0.load(Ordering::Acquire);
         for idx in 0..=top {
-            if let Some(entrant) = self.slots[idx].enter() {
-                acc = entrant.with_ring(|ring| f(acc, ring));
+            if let Some(entrant) = self.slots[idx].enter()
+                && let Some(next) = entrant.with_ring(|ring| f(acc, ring))
+            {
+                acc = next;
             }
         }
         acc

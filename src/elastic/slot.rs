@@ -80,8 +80,7 @@ impl RingState {
             STATE_EMPTY => Self::Empty,
             STATE_PROVISIONING => Self::Provisioning,
             STATE_ALLOCATING => Self::Allocating,
-            STATE_QUIESCING => Self::Quiescing,
-            _ => unreachable!(),
+            _ => Self::Quiescing,
         }
     }
 }
@@ -174,10 +173,13 @@ impl<R> RingSlot<R> {
     /// Claim this slot for single-flight provisioning from `Empty`.
     pub(crate) fn begin_provisioning_from_empty(&self, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        assert_eq!(
+        debug_assert_eq!(
             prev, STATE_EMPTY,
             "slot must be Empty to begin provisioning"
         );
+        if prev != STATE_EMPTY {
+            return;
+        }
         self.state.0.store(STATE_PROVISIONING, Ordering::Release);
     }
 
@@ -199,16 +201,20 @@ impl<R> RingSlot<R> {
         is_teardown_done: impl FnOnce() -> bool,
     ) -> ReopenOutcome<R> {
         let prev = self.state.0.load(Ordering::Acquire);
-        assert_eq!(prev, STATE_QUIESCING, "slot must be Quiescing to reopen");
+        debug_assert_eq!(prev, STATE_QUIESCING, "slot must be Quiescing to reopen");
+        if prev != STATE_QUIESCING {
+            return ReopenOutcome::Deallocating;
+        }
 
         // SAFETY: `TransitionGuard` is held and state is QUIESCING with 0
         // entrants (guaranteed by `quiesce()` waiting for entrants == 0).
         let outcome = self.storage.with_mut(|ptr| unsafe {
             let storage = &mut *ptr;
-            let upgraded = match storage {
-                SlotStorage::Quiescing(weak) => weak.upgrade(),
-                _ => unreachable!("slot in QUIESCING must hold SlotStorage::Quiescing"),
+            let SlotStorage::Quiescing(weak) = storage else {
+                debug_assert!(false, "slot in QUIESCING must hold SlotStorage::Quiescing");
+                return ReopenOutcome::Deallocating;
             };
+            let upgraded = weak.upgrade();
             match upgraded {
                 Some(arc) => {
                     let cloned = arc.clone();
@@ -249,10 +255,13 @@ impl<R> RingSlot<R> {
     /// it for allocations.
     pub(crate) fn finish_provisioning(&self, ring: RingArc<R>, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        assert_eq!(
+        debug_assert_eq!(
             prev, STATE_PROVISIONING,
             "slot must be Provisioning to finish provisioning"
         );
+        if prev != STATE_PROVISIONING {
+            return;
+        }
 
         // SAFETY: `TransitionGuard` is held and state is PROVISIONING with 0
         // entrants; no reader can observe `storage`.
@@ -266,10 +275,13 @@ impl<R> RingSlot<R> {
     /// Revert a failed or aborted `Provisioning` slot back to `Empty`.
     pub(crate) fn abort_provisioning(&self, _guard: &TransitionGuard<'_>) {
         let prev = self.state.0.load(Ordering::Acquire);
-        assert_eq!(
+        debug_assert_eq!(
             prev, STATE_PROVISIONING,
             "slot must be Provisioning to abort"
         );
+        if prev != STATE_PROVISIONING {
+            return;
+        }
 
         // SAFETY: `TransitionGuard` is held and state is PROVISIONING with 0
         // entrants.
@@ -288,14 +300,17 @@ impl<R> RingSlot<R> {
     /// `Dealloc` or drop callbacks).
     ///
     /// Caller must NOT hold a [`SlotEntrant`] on this slot.
-    pub(crate) fn quiesce(&self, _guard: &TransitionGuard<'_>) -> RingArc<R> {
+    pub(crate) fn quiesce(&self, _guard: &TransitionGuard<'_>) -> Option<RingArc<R>> {
         let mut cur = self.state.0.load(Ordering::Relaxed);
         loop {
-            assert_eq!(
+            debug_assert_eq!(
                 cur & STATE_MASK,
                 STATE_ALLOCATING,
                 "slot must be Allocating to quiesce"
             );
+            if (cur & STATE_MASK) != STATE_ALLOCATING {
+                return None;
+            }
             let next = (cur & !STATE_MASK) | STATE_QUIESCING;
             match self
                 .state
@@ -320,11 +335,15 @@ impl<R> RingSlot<R> {
             let storage = &mut *ptr;
             let old = core::mem::replace(storage, SlotStorage::Empty);
             let SlotStorage::Allocating(arc) = old else {
-                unreachable!("slot in ALLOCATING must hold SlotStorage::Allocating");
+                debug_assert!(
+                    false,
+                    "slot in ALLOCATING must hold SlotStorage::Allocating"
+                );
+                return None;
             };
             let weak = ring_ref::downgrade(&arc);
             *storage = SlotStorage::Quiescing(weak);
-            arc
+            Some(arc)
         })
     }
 }
@@ -343,14 +362,17 @@ pub(crate) struct SlotEntrant<'a, R> {
 impl<R> SlotEntrant<'_, R> {
     /// Access the slot's backing `RingArc<R>` without bumping its strong count.
     #[inline]
-    pub(crate) fn with_ring<T>(&self, f: impl FnOnce(&RingArc<R>) -> T) -> T {
+    pub(crate) fn with_ring<T>(&self, f: impl FnOnce(&RingArc<R>) -> T) -> Option<T> {
         // SAFETY: While `SlotEntrant` is alive, `entrants >= 1` prevents
         // `quiesce()` from mutating `storage`, and `enter()`'s Acquire CAS
         // synchronized with the Release store that published `Allocating`.
         self.slot.storage.with(|ptr| unsafe {
             match &*ptr {
-                SlotStorage::Allocating(arc) => f(arc),
-                _ => unreachable!("SlotEntrant guarantees SlotStorage::Allocating"),
+                SlotStorage::Allocating(arc) => Some(f(arc)),
+                _ => {
+                    debug_assert!(false, "SlotEntrant guarantees SlotStorage::Allocating");
+                    None
+                }
             }
         })
     }
