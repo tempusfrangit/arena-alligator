@@ -370,6 +370,7 @@ impl ArenaInner {
         let bitmap = match AtomicBitmap::try_new(slot_count) {
             Ok(bm) => bm,
             Err(err) => {
+                drop(meta);
                 // SAFETY: caller transferred ownership of `ptr..ptr+len` and `dealloc`.
                 unsafe { dealloc.dealloc(ptr, len) };
                 return Err(err);
@@ -379,6 +380,7 @@ impl ArenaInner {
             InitPolicy::Zero => match AtomicBitmap::try_new_empty(slot_count) {
                 Ok(bm) => Some(bm),
                 Err(err) => {
+                    drop(meta);
                     // SAFETY: same ownership release on metadata OOM.
                     unsafe { dealloc.dealloc(ptr, len) };
                     return Err(err);

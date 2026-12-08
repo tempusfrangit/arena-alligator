@@ -184,14 +184,13 @@ impl ElasticFixedConfig {
                 let ptr = region.ptr.as_ptr();
                 if (ptr as usize) & (spec.alignment - 1) != 0 {
                     // SAFETY: Provider transferred ownership of `ptr..ptr+len`
-                    // to `RingRegion`; release it rather than leaking memory or
-                    // OS/RDMA registrations on validation rejection.
-                    unsafe { region.dealloc.dealloc(ptr, region.len) };
+                    // to `RingRegion`; drop metadata before releasing backing.
+                    unsafe { region.release() };
                     return Err(BuildError::InvalidAlignment);
                 }
                 if region.len < spec.total_size {
                     // SAFETY: Same ownership release as alignment rejection.
-                    unsafe { region.dealloc.dealloc(ptr, region.len) };
+                    unsafe { region.release() };
                     return Err(BuildError::SlotSizeExceedsBacking);
                 }
                 // SAFETY: Caller of `with_provider` upheld `from_raw` safety

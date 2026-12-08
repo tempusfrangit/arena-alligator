@@ -75,7 +75,10 @@ impl ErasedRingRegion {
         } else {
             match try_box(region.meta) {
                 Ok(boxed) => Some(boxed as Box<dyn Any + Send + Sync>),
-                Err(_meta) => {
+                Err(meta) => {
+                    // Drop caller metadata (e.g. RDMA `ibv_mr`) strictly BEFORE
+                    // releasing backing memory via `Dealloc::dealloc`.
+                    drop(meta);
                     // SAFETY: provider transferred ownership of `ptr..ptr+len`
                     // and `dealloc`; release it instead of leaking on metadata OOM.
                     unsafe { region.dealloc.dealloc(ptr.as_ptr(), len) };
@@ -86,6 +89,7 @@ impl ErasedRingRegion {
         let dealloc = match ErasedDealloc::try_new(region.dealloc) {
             Ok(erased) => erased,
             Err(dealloc) => {
+                drop(meta);
                 // SAFETY: same ownership release when erasing `dealloc` OOMs.
                 unsafe { dealloc.dealloc(ptr.as_ptr(), len) };
                 return Err(BuildError::OutOfMemory);
@@ -97,6 +101,14 @@ impl ErasedRingRegion {
             dealloc,
             meta,
         })
+    }
+
+    /// Drop metadata before releasing the backing region on validation or
+    /// construction errors, preserving the documented teardown order.
+    pub(crate) unsafe fn release(self) {
+        drop(self.meta);
+        // SAFETY: caller upholds `Dealloc::dealloc` contract for `ptr..ptr+len`.
+        unsafe { self.dealloc.dealloc(self.ptr.as_ptr(), self.len) };
     }
 }
 
