@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
 use core::alloc::Layout;
+use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 
 /// Strategy for deallocating arena backing memory.
 ///
@@ -60,9 +62,9 @@ unsafe impl Dealloc for NoDealloc {
 /// Erases `D: Dealloc` once at arena construction time. The arena's
 /// `Drop` impl calls `drop_fn` exactly once.
 pub(crate) struct ErasedDealloc {
-    data: *mut (),
-    drop_fn: unsafe fn(*mut (), *mut u8, usize),
-    free_fn: unsafe fn(*mut ()),
+    data: NonNull<()>,
+    drop_fn: unsafe fn(NonNull<()>, *mut u8, usize),
+    free_fn: unsafe fn(NonNull<()>),
 }
 
 // SAFETY: The contained D: Dealloc is Send + Sync + 'static,
@@ -77,19 +79,18 @@ impl ErasedDealloc {
     /// box is a no-op allocation; for sized types like `HeapDealloc`
     /// it stores the `Layout` on the heap once at construction time.
     pub(crate) fn new<D: Dealloc>(dealloc: D) -> Self {
-        unsafe fn drop_fn<D: Dealloc>(data: *mut (), ptr: *mut u8, len: usize) {
-            debug_assert!(!data.is_null());
-            let dealloc = unsafe { *Box::from_raw(data as *mut D) };
+        unsafe fn drop_fn<D: Dealloc>(data: NonNull<()>, ptr: *mut u8, len: usize) {
+            // SAFETY: new pairs this pointer with the functions for the boxed D.
+            let dealloc = unsafe { *Box::from_raw(data.cast::<D>().as_ptr()) };
             unsafe { dealloc.dealloc(ptr, len) };
         }
 
-        unsafe fn free_fn<D>(data: *mut ()) {
-            if !data.is_null() {
-                unsafe { drop(Box::from_raw(data as *mut D)) };
-            }
+        unsafe fn free_fn<D>(data: NonNull<()>) {
+            // SAFETY: Drop owns the boxed D until dealloc consumes it.
+            unsafe { drop(Box::from_raw(data.cast::<D>().as_ptr())) };
         }
 
-        let data = Box::into_raw(Box::new(dealloc)) as *mut ();
+        let data = NonNull::from(Box::leak(Box::new(dealloc))).cast();
         Self {
             data,
             drop_fn: drop_fn::<D>,
@@ -100,13 +101,7 @@ impl ErasedDealloc {
     /// A no-op sentinel used as a replacement value in Drop impls
     /// after the real deallocator has been taken.
     pub(crate) fn noop() -> Self {
-        unsafe fn noop_fn(_data: *mut (), _ptr: *mut u8, _len: usize) {}
-        unsafe fn noop_free(_data: *mut ()) {}
-        Self {
-            data: core::ptr::null_mut(),
-            drop_fn: noop_fn,
-            free_fn: noop_free,
-        }
+        Self::new(NoDealloc)
     }
 
     /// Call the erased deallocator. Consumes the payload.
@@ -115,12 +110,10 @@ impl ErasedDealloc {
     ///
     /// Must be called exactly once. `ptr` and `len` must match the
     /// original arena backing memory.
-    pub(crate) unsafe fn dealloc(mut self, ptr: *mut u8, len: usize) {
-        let data = self.data;
-        // Prevent Drop from double-freeing: null the data pointer
-        // so free_fn in Drop is a no-op.
-        self.data = core::ptr::null_mut();
-        unsafe { (self.drop_fn)(data, ptr, len) };
+    pub(crate) unsafe fn dealloc(self, ptr: *mut u8, len: usize) {
+        // drop_fn takes ownership of the box, including if D::dealloc unwinds.
+        let owner = ManuallyDrop::new(self);
+        unsafe { (owner.drop_fn)(owner.data, ptr, len) };
     }
 }
 

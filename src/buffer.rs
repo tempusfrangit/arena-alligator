@@ -4,7 +4,7 @@ use core::mem::ManuallyDrop;
 use bytes::buf::UninitSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::allocation::{AllocationKind, ArenaRef};
+use crate::allocation::Allocation;
 use crate::error::BufferFullError;
 use crate::handle::BufferHandle;
 
@@ -13,10 +13,14 @@ use crate::handle::BufferHandle;
 /// Created by [`FixedArena::allocate()`](crate::FixedArena::allocate). Write data via `BufMut` trait methods,
 /// then call [`freeze()`](Buffer::freeze) to produce immutable `Bytes`.
 ///
+/// For a fixed-capacity buffer, use [`Buffer::try_put_slice`] to report an
+/// oversized write as an error. The [`BufMut::put_slice`] trait method panics
+/// when the input exceeds the remaining capacity. [`BufMut::advance_mut`] panics
+/// if the count exceeds the space in the current writable chunk.
+///
 /// Dropping without freezing returns the slot to the arena.
 pub struct Buffer {
-    pub(crate) owner: ManuallyDrop<ArenaRef>,
-    pub(crate) allocation: AllocationKind,
+    allocation: ManuallyDrop<Allocation>,
     pub(crate) ptr: *mut u8,
     pub(crate) auto_spill: bool,
     pub(crate) offset: usize,
@@ -32,39 +36,15 @@ pub struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    pub(crate) fn new_fixed(
-        owner: ArenaRef,
+    pub(crate) fn new(
+        allocation: Allocation,
         ptr: *mut u8,
         auto_spill: bool,
-        slot_idx: usize,
         offset: usize,
         capacity: usize,
     ) -> Self {
         Self {
-            owner: ManuallyDrop::new(owner),
-            allocation: AllocationKind::Fixed { slot_idx },
-            ptr,
-            auto_spill,
-            offset,
-            capacity,
-            len: 0,
-            released: false,
-            spilled: None,
-        }
-    }
-
-    pub(crate) fn new_buddy(
-        owner: ArenaRef,
-        ptr: *mut u8,
-        auto_spill: bool,
-        order: usize,
-        block_idx: usize,
-        offset: usize,
-        capacity: usize,
-    ) -> Self {
-        Self {
-            owner: ManuallyDrop::new(owner),
-            allocation: AllocationKind::Buddy { order, block_idx },
+            allocation: ManuallyDrop::new(allocation),
             ptr,
             auto_spill,
             offset,
@@ -155,7 +135,7 @@ impl Buffer {
             return spilled.freeze();
         }
 
-        self.owner.record_frozen();
+        self.allocation.record_frozen();
         if self.len == 0 {
             // Release the slot immediately rather than pinning arena capacity
             // behind an empty Bytes handle.
@@ -164,15 +144,14 @@ impl Buffer {
         }
 
         let ptr = self.ptr;
-        // SAFETY: owner is valid and taken exactly once during freeze.
-        let owner = unsafe { ManuallyDrop::take(&mut self.owner) };
-        let allocation = self.allocation;
+        // SAFETY: allocation is valid and taken exactly once during freeze.
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let offset = self.offset;
         let len = self.len;
 
         core::mem::forget(self);
 
-        let handle = BufferHandle::new(owner, allocation, ptr, offset, len);
+        let handle = BufferHandle::new(allocation, ptr, offset, len);
         Bytes::from_owner(handle)
     }
 
@@ -191,18 +170,18 @@ impl Buffer {
         let src = unsafe { core::slice::from_raw_parts(self.ptr.add(self.offset), self.len) };
         buffer.extend_from_slice(src);
 
-        self.owner.record_spill();
-        self.owner.release(self.allocation);
-        self.released = true;
-
+        self.allocation.record_spill();
+        // A custom waiter may unwind after release has returned the slot to the arena.
         self.spilled = Some(buffer);
+        self.released = true;
+        self.allocation.release();
     }
 }
 
 impl fmt::Debug for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Buffer")
-            .field("allocation", &self.allocation)
+            .field("allocation", &*self.allocation)
             .field("offset", &self.offset)
             .field("capacity", &self.capacity)
             .field("len", &self.len)
@@ -212,11 +191,11 @@ impl fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // SAFETY: freeze forgets the buffer after moving its allocation.
+        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         if !self.released {
-            self.owner.release(self.allocation);
+            allocation.release();
         }
-        // SAFETY: owner is valid unless taken during freeze.
-        unsafe { ManuallyDrop::drop(&mut self.owner) };
     }
 }
 
@@ -236,12 +215,12 @@ unsafe impl BufMut for Buffer {
 
     unsafe fn advance_mut(&mut self, cnt: usize) {
         if let Some(buf) = &mut self.spilled {
-            // SAFETY: caller guarantees cnt bytes were initialized in chunk_mut.
+            // SAFETY: the caller guarantees cnt bytes of the chunk are initialized.
             unsafe { buf.advance_mut(cnt) };
             return;
         }
         assert!(
-            self.len + cnt <= self.capacity,
+            cnt <= self.capacity - self.len,
             "arena buffer overflow: {} + {} > {}",
             self.len,
             cnt,
@@ -301,6 +280,68 @@ mod tests {
         assert_eq!(buf.len(), 5);
         assert!(!buf.is_empty());
         assert_eq!(buf.remaining_mut(), 59);
+    }
+
+    #[test]
+    fn advance_initialized_chunks_across_a_spill() {
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build()
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        for byte in [1, 2] {
+            buf.chunk_mut()[..1].copy_from_slice(&[byte]);
+            // SAFETY: the first byte of this chunk has been initialized.
+            unsafe { buf.advance_mut(1) };
+            // SAFETY: advancing by zero requires no initialized bytes.
+            unsafe { buf.advance_mut(0) };
+        }
+        assert!(buf.is_spilled());
+        assert_eq!(buf.freeze().as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "arena buffer overflow")]
+    fn advance_mut_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"ab");
+        // SAFETY: overflow assertion fires before length is updated or read.
+        unsafe { buf.advance_mut(3) };
+    }
+
+    #[test]
+    #[should_panic(expected = "arena buffer overflow")]
+    fn advance_mut_wraparound_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"a");
+        // SAFETY: overflow assertion fires before length is updated or read.
+        unsafe { buf.advance_mut(usize::MAX) };
+    }
+
+    #[test]
+    #[should_panic(expected = "advance out of bounds")]
+    fn spilled_advance_mut_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build()
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"ab");
+        assert!(buf.is_spilled());
+        // SAFETY: BytesMut::advance_mut asserts bounds before updating length.
+        unsafe { buf.advance_mut(usize::MAX) };
     }
 
     #[test]
