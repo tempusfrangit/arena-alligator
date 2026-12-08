@@ -39,6 +39,7 @@ pub enum PageSize {
     /// Page size is not known. No prefaulting will occur.
     Unknown,
     /// Detect page size from the OS via `sysconf(_SC_PAGESIZE)`.
+    /// If detection fails, the kernel faults pages on first access.
     ///
     /// Only available on Unix with the `libc` feature enabled.
     #[cfg(all(unix, feature = "libc"))]
@@ -52,18 +53,18 @@ impl PageSize {
         match self {
             PageSize::Unknown => None,
             #[cfg(all(unix, feature = "libc"))]
-            PageSize::Auto => Some(os_page_size()),
+            PageSize::Auto => {
+                // SAFETY: querying the system page size has no preconditions.
+                detected_page_size(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            }
             PageSize::Size(n) => Some(n.get()),
         }
     }
 }
 
 #[cfg(all(unix, feature = "libc"))]
-fn os_page_size() -> usize {
-    // SAFETY: sysconf(_SC_PAGESIZE) is always safe and returns a positive value.
-    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    debug_assert!(ps > 0);
-    ps as usize
+fn detected_page_size(value: libc::c_long) -> Option<usize> {
+    usize::try_from(value).ok().filter(|&size| size > 0)
 }
 
 /// Touch one byte per page to force physical backing.
@@ -1164,6 +1165,14 @@ mod tests {
         .build()
         .unwrap();
         assert_eq!(arena.slot_count(), 4);
+    }
+
+    #[cfg(all(unix, feature = "libc"))]
+    #[test]
+    fn invalid_system_page_sizes_skip_prefaulting() {
+        assert_eq!(super::detected_page_size(-1), None);
+        assert_eq!(super::detected_page_size(0), None);
+        assert_eq!(super::detected_page_size(4096), Some(4096));
     }
 
     #[cfg(all(unix, feature = "libc"))]
