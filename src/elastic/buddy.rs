@@ -651,6 +651,13 @@ impl ElasticBuddyArena {
         let mut mutation_reprobes = 0usize;
         let mut retries = self.inner.controller.max_rings();
         loop {
+            let (in_flight_before, seq_before) =
+                self.inner
+                    .controller
+                    .fold_active((false, 0usize), |(inf, seq), managed| {
+                        let (r_inf, r_seq) = managed.ring().inner.mutation_snapshot();
+                        (inf || r_inf, seq.wrapping_add(r_seq))
+                    });
             match self.inner.controller.probe_alloc(|managed| {
                 let ring = managed.ring();
                 let target_order = ring.inner.order_for_request(len.get())?;
@@ -680,27 +687,33 @@ impl ElasticBuddyArena {
                     });
                 }
                 Err(observed_top) => {
-                    // Re-probe ONLY while an active ring actually has an
-                    // in-flight split or buddy-coalesce mutation holding a
-                    // parent block off the bitmaps. Avoids both false
-                    // exhaustion/expansion during concurrent splits AND wasted
-                    // re-probes under real external fragmentation.
+                    // Re-probe ONLY when a split or buddy-coalesce mutation was
+                    // in flight before/after our failed scan OR completed during
+                    // the scan (`seq_after != seq_before`). Avoids both false
+                    // exhaustion/expansion on small rings AND wasted re-probes
+                    // under real external fragmentation.
                     if mutation_reprobes < MAX_MUTATION_REPROBES
                         && req_block <= self.inner.config.geometries[observed_top].total_size()
-                        && self.inner.controller.fold_active(false, |acc, managed| {
-                            acc || managed.ring().inner.has_in_flight_mutations()
-                        })
                     {
-                        mutation_reprobes += 1;
-                        if mutation_reprobes <= 8 {
-                            core::hint::spin_loop();
-                        } else {
-                            #[cfg(feature = "std")]
-                            std::thread::yield_now();
-                            #[cfg(not(feature = "std"))]
-                            core::hint::spin_loop();
+                        let (in_flight_after, seq_after) = self.inner.controller.fold_active(
+                            (false, 0usize),
+                            |(inf, seq), managed| {
+                                let (r_inf, r_seq) = managed.ring().inner.mutation_snapshot();
+                                (inf || r_inf, seq.wrapping_add(r_seq))
+                            },
+                        );
+                        if in_flight_before || in_flight_after || seq_after != seq_before {
+                            mutation_reprobes += 1;
+                            if mutation_reprobes <= 8 {
+                                core::hint::spin_loop();
+                            } else {
+                                #[cfg(feature = "std")]
+                                std::thread::yield_now();
+                                #[cfg(not(feature = "std"))]
+                                core::hint::spin_loop();
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     if retries == 0 {
                         self.inner

@@ -24,6 +24,10 @@ pub(crate) struct BuddyArenaInner {
     /// currently holding a parent block off the free bitmaps while publishing
     /// its children or merged ancestor.
     in_flight_mutations: AtomicUsize,
+    /// Monotonic generation counter incremented when a split or coalesce starts
+    /// and again when it finishes, closing the window where a mutation finishes
+    /// between a failed bitmap scan and the `in_flight_mutations` recheck.
+    mutation_seq: AtomicUsize,
     pub(crate) auto_spill: bool,
     pub(crate) cap_capacity: bool,
     pub(crate) init_policy: crate::arena::InitPolicy,
@@ -63,20 +67,25 @@ impl Drop for BuddyArenaInner {
     }
 }
 
-struct InFlightGuard<'a>(&'a AtomicUsize);
+struct InFlightGuard<'a> {
+    in_flight: &'a AtomicUsize,
+    seq: &'a AtomicUsize,
+}
 
 impl<'a> InFlightGuard<'a> {
     #[inline]
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
+    fn enter(in_flight: &'a AtomicUsize, seq: &'a AtomicUsize) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        seq.fetch_add(1, Ordering::Release);
+        Self { in_flight, seq }
     }
 }
 
 impl Drop for InFlightGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::Release);
+        self.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -428,6 +437,7 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedBuddyArenaBuilder<D, Mode> {
             free_bitmaps: free_bitmaps.into_boxed_slice(),
             nonempty_orders: AtomicUsize::new(1usize << max_order),
             in_flight_mutations: AtomicUsize::new(0),
+            mutation_seq: AtomicUsize::new(0),
             auto_spill: self.config.auto_spill,
             cap_capacity: false,
             init_policy: self.config.init_policy,
@@ -966,6 +976,7 @@ impl BuddyArenaInner {
             free_bitmaps,
             nonempty_orders: AtomicUsize::new(1usize << max_order),
             in_flight_mutations: AtomicUsize::new(0),
+            mutation_seq: AtomicUsize::new(0),
             auto_spill,
             cap_capacity: geometry.cap_capacity(),
             init_policy,
@@ -1025,6 +1036,7 @@ impl BuddyArenaInner {
             free_bitmaps,
             nonempty_orders: AtomicUsize::new(1usize << max_order),
             in_flight_mutations: AtomicUsize::new(0),
+            mutation_seq: AtomicUsize::new(0),
             auto_spill,
             cap_capacity: geometry.cap_capacity(),
             init_policy,
@@ -1056,8 +1068,10 @@ impl BuddyArenaInner {
     /// Claim a free block of order `>= target_order` using the summary bitmask
     /// with full-scan fallback.
     #[inline]
-    pub(crate) fn has_in_flight_mutations(&self) -> bool {
-        self.in_flight_mutations.load(Ordering::Acquire) > 0
+    pub(crate) fn mutation_snapshot(&self) -> (bool, usize) {
+        let seq = self.mutation_seq.load(Ordering::Acquire);
+        let in_flight = self.in_flight_mutations.load(Ordering::Acquire) > 0;
+        (in_flight, seq)
     }
 
     /// Claim and split a block of at least `target_order`, tracking
@@ -1071,7 +1085,7 @@ impl BuddyArenaInner {
             self.maybe_clear_summary(target_order);
             return Some((target_order, block_idx, 0));
         }
-        let _guard = InFlightGuard::enter(&self.in_flight_mutations);
+        let _guard = InFlightGuard::enter(&self.in_flight_mutations, &self.mutation_seq);
         let (order, block_idx) = self.try_claim_block(target_order)?;
         Some(self.split_down_raw(order, block_idx, target_order))
     }
@@ -1199,7 +1213,10 @@ impl BuddyArenaInner {
                 }
             }
             if _in_flight.is_none() {
-                _in_flight = Some(InFlightGuard::enter(&self.in_flight_mutations));
+                _in_flight = Some(InFlightGuard::enter(
+                    &self.in_flight_mutations,
+                    &self.mutation_seq,
+                ));
             }
             self.maybe_clear_summary(order);
             block_idx /= 2;

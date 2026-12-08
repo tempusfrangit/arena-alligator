@@ -1229,52 +1229,54 @@ fn buddy_ring_meta_drops_before_dealloc() {
 #[cfg(all(feature = "std", not(miri), not(loom)))]
 #[test]
 fn concurrent_buddy_split_merge_avoids_false_expansion_and_arena_full() {
-    for max_rings in [1usize, 4] {
-        let geo = BuddyGeometry::exact(nz(1024 * 1024), nz(64)).unwrap();
-        let arena = ElasticBuddyArena::builder(geo, nz(max_rings))
-            .policy(ElasticPolicy::new().placement(PlacementPolicy::FirstFit))
-            .page_size(PageSize::Unknown)
-            .build()
-            .unwrap();
+    for ring_size in [4096usize, 1024 * 1024] {
+        for max_rings in [1usize, 4] {
+            let geo = BuddyGeometry::exact(nz(ring_size), nz(64)).unwrap();
+            let arena = ElasticBuddyArena::builder(geo, nz(max_rings))
+                .policy(ElasticPolicy::new().placement(PlacementPolicy::FirstFit))
+                .page_size(PageSize::Unknown)
+                .build()
+                .unwrap();
 
-        let threads = 4;
-        let barrier = Arc::new(std::sync::Barrier::new(threads));
-        let full_errors = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let a = arena.clone();
-            let b = Arc::clone(&barrier);
-            let errs = Arc::clone(&full_errors);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                for _ in 0..500 {
-                    match a.allocate(nz(64)) {
-                        Ok(buf) => drop(buf),
-                        Err(AllocError::ArenaFull) => {
-                            errs.fetch_add(1, Ordering::Relaxed);
+            let threads = 4;
+            let barrier = Arc::new(std::sync::Barrier::new(threads));
+            let full_errors = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let a = arena.clone();
+                let b = Arc::clone(&barrier);
+                let errs = Arc::clone(&full_errors);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..500 {
+                        match a.allocate(nz(64)) {
+                            Ok(buf) => drop(buf),
+                            Err(AllocError::ArenaFull) => {
+                                errs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(other) => panic!("unexpected error: {other:?}"),
                         }
-                        Err(other) => panic!("unexpected error: {other:?}"),
                     }
-                }
-            }));
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let m = arena.metrics();
+            assert_eq!(m.bytes_live, 0);
+            // Unoptimized debug builds on oversubscribed 2-vCPU CI runners can
+            // preempt a thread mid-split longer than the 8-iteration spin window.
+            let max_full = if cfg!(debug_assertions) { 10 } else { 0 };
+            let max_exp = if cfg!(debug_assertions) { 2 } else { 0 };
+            assert!(
+                full_errors.load(Ordering::Relaxed) <= max_full,
+                "unexpected false ArenaFull with max_rings={max_rings}: got {}, metrics={m:?}",
+                full_errors.load(Ordering::Relaxed)
+            );
+            assert!(
+                m.expansions <= max_exp,
+                "unexpected false ring expansion with ring_size={ring_size}, max_rings={max_rings}: metrics={m:?}"
+            );
         }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let m = arena.metrics();
-        assert_eq!(m.bytes_live, 0);
-        // Unoptimized debug builds on oversubscribed 2-vCPU CI runners can
-        // preempt a thread mid-split longer than the 8-iteration spin window.
-        let max_full = if cfg!(debug_assertions) { 10 } else { 0 };
-        let max_exp = if cfg!(debug_assertions) { 2 } else { 0 };
-        assert!(
-            full_errors.load(Ordering::Relaxed) <= max_full,
-            "unexpected false ArenaFull with max_rings={max_rings}: got {}, metrics={m:?}",
-            full_errors.load(Ordering::Relaxed)
-        );
-        assert!(
-            m.expansions <= max_exp,
-            "unexpected false ring expansion with max_rings={max_rings}: metrics={m:?}"
-        );
     }
 }
