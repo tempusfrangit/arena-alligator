@@ -7,6 +7,8 @@ mod policy;
 mod provider;
 mod slot;
 
+#[cfg(all(test, feature = "async-alloc", not(loom)))]
+mod async_tests;
 #[cfg(test)]
 mod buddy_tests;
 #[cfg(test)]

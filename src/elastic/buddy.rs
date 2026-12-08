@@ -516,7 +516,6 @@ impl ElasticBuddyArena {
     }
 
     #[cfg(feature = "async-alloc")]
-    #[allow(dead_code)]
     pub(crate) fn waiting(&self) -> &AtomicUsize {
         &self.inner.waiting
     }
@@ -524,7 +523,6 @@ impl ElasticBuddyArena {
     /// Compute the buddy order for `len` against the largest configured ring
     /// across `0..max_rings`, returning `None` if `len` exceeds `max_ring_size`.
     #[cfg(feature = "async-alloc")]
-    #[allow(dead_code)]
     pub(crate) fn order_for_max_ring(&self, len: usize) -> Option<usize> {
         let min_block = self.inner.config.min_block_size;
         let size = len.max(min_block).checked_next_power_of_two()?;
@@ -958,7 +956,6 @@ impl<Mode> ElasticBuddyArenaBuilder<Mode> {
     }
 
     #[cfg(feature = "async-alloc")]
-    #[allow(dead_code)]
     fn build_elastic_async_parts<W: crate::async_alloc::BuddyWaiter>(
         self,
         make_waiters: impl FnOnce(usize) -> W,
@@ -1001,12 +998,50 @@ impl ElasticBuddyArenaBuilder<Standard> {
     pub fn build(self) -> Result<ElasticBuddyArena, BuildError> {
         self.build_elastic()
     }
+
+    /// Build an async-capable elastic buddy arena with the default
+    /// [`NotifyWaiters`](crate::NotifyWaiters) notification strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::AsyncElasticBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(crate::NotifyWaiters::new)?;
+        Ok(crate::AsyncElasticBuddyArena::new(arena, waiters))
+    }
+
+    /// Build an async-capable elastic buddy arena with a custom
+    /// [`BuddyWaiter`](crate::BuddyWaiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::BuddyWaiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::AsyncElasticBuddyArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(|_| waiters)?;
+        Ok(crate::AsyncElasticBuddyArena::new(arena, waiters))
+    }
 }
 
 impl ElasticBuddyArenaBuilder<AutoSpill> {
     /// Build the elastic buddy arena with auto-spill enabled.
     pub fn build(self) -> Result<ElasticBuddyArena, BuildError> {
         self.build_elastic()
+    }
+
+    /// Build an async-capable elastic buddy arena with auto-spill and the
+    /// default [`NotifyWaiters`](crate::NotifyWaiters) strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::AsyncElasticBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(crate::NotifyWaiters::new)?;
+        Ok(crate::AsyncElasticBuddyArena::new(arena, waiters))
+    }
+
+    /// Build an async-capable elastic buddy arena with auto-spill and a custom
+    /// [`BuddyWaiter`](crate::BuddyWaiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::BuddyWaiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::AsyncElasticBuddyArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(|_| waiters)?;
+        Ok(crate::AsyncElasticBuddyArena::new(arena, waiters))
     }
 }
 
@@ -1062,6 +1097,31 @@ impl ElasticBuddyArenaBuilder<HazmatRaw> {
     /// Build a raw-access elastic buddy arena.
     pub fn build(self) -> Result<RawElasticBuddyArena, BuildError> {
         self.build_elastic().map(RawElasticBuddyArena)
+    }
+
+    /// Build an async raw-access elastic buddy arena with the default
+    /// [`NotifyWaiters`](crate::NotifyWaiters) notification strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::hazmat::AsyncRawElasticBuddyArena, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(crate::NotifyWaiters::new)?;
+        Ok(crate::hazmat::AsyncRawElasticBuddyArena::new(
+            RawElasticBuddyArena(arena),
+            waiters,
+        ))
+    }
+
+    /// Build an async raw-access elastic buddy arena with a custom
+    /// [`BuddyWaiter`](crate::BuddyWaiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::BuddyWaiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::hazmat::AsyncRawElasticBuddyArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(|_| waiters)?;
+        Ok(crate::hazmat::AsyncRawElasticBuddyArena::new(
+            RawElasticBuddyArena(arena),
+            waiters,
+        ))
     }
 }
 

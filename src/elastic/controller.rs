@@ -71,7 +71,6 @@ pub(crate) enum TeardownWake {
         wake_handle: crate::async_alloc::WakeHandle,
         waiting: Arc<AtomicUsize>,
     },
-    #[allow(dead_code)]
     Buddy {
         wake_handle: crate::async_alloc::BuddyWakeHandle,
         waiting: Arc<AtomicUsize>,

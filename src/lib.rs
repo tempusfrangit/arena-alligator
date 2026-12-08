@@ -95,18 +95,22 @@
 //!
 //! # Async allocation
 //!
-//! With the `async-alloc` feature, [`AsyncFixedArena`] and [`AsyncBuddyArena`]
-//! provide `allocate_async()`, which parks until capacity is available. The
-//! buddy variant returns a `Result` and fails fast with
-//! [`AllocError::RequestTooLarge`] for a request larger than the arena could
-//! ever satisfy, rather than parking forever.
+//! With the `async-alloc` feature, [`AsyncFixedArena`], [`AsyncBuddyArena`],
+//! [`AsyncElasticFixedArena`], and [`AsyncElasticBuddyArena`] provide
+//! `allocate_async()`, which parks until capacity is available (expanding
+//! elastic rings up to `max_rings` before parking). The buddy variants return
+//! a `Result` and fail fast with [`AllocError::RequestTooLarge`] for a request
+//! larger than the arena (or its largest configured ring) could ever satisfy,
+//! rather than parking forever.
 //!
 //! With the `hazmat-raw-access` and `async-alloc` features, a builder in
 //! hazmat mode has `build_async()` and `build_async_with(waiters)`. They
-//! return [`hazmat::AsyncRawFixedArena`] and [`hazmat::AsyncRawBuddyArena`].
-//! `raw_alloc_async()` waits until a region is available. For a buddy arena,
-//! a request larger than the arena returns [`AllocError::RequestTooLarge`]
-//! immediately. The sync methods stay available through `Deref`.
+//! return [`hazmat::AsyncRawFixedArena`], [`hazmat::AsyncRawBuddyArena`],
+//! [`hazmat::AsyncRawElasticFixedArena`], and
+//! [`hazmat::AsyncRawElasticBuddyArena`]. `raw_alloc_async()` waits until a
+//! region is available. For buddy arenas, a request larger than the arena
+//! returns [`AllocError::RequestTooLarge`] immediately. The sync methods stay
+//! available through `Deref`.
 //!
 //! # `no_std`
 //!
@@ -120,7 +124,7 @@
 //! | ------- | ------- | --------------- |
 //! | `std` | yes | Standard-library integrations and dependency features; required by `async-alloc` |
 //! | `libc` | yes | Page size detection via `sysconf` on Unix |
-//! | `async-alloc` | no | [`AsyncFixedArena`] / [`AsyncBuddyArena`] via tokio (implies `std`) |
+//! | `async-alloc` | no | Async fixed, buddy, and elastic arenas via tokio (implies `std`) |
 //! | `hazmat-raw-access` | no | Raw pointer access to arena memory |
 //!
 //! For `no_std` usage, disable default features:
@@ -178,5 +182,6 @@ pub use spec::{BuddyHint, SlotSpec};
 
 #[cfg(feature = "async-alloc")]
 pub use async_alloc::{
-    AsyncBuddyArena, AsyncFixedArena, BuddyWaiter, NotifyWaiters, WaitRegistration, Waiter,
+    AsyncBuddyArena, AsyncElasticBuddyArena, AsyncElasticFixedArena, AsyncFixedArena, BuddyWaiter,
+    NotifyWaiters, WaitRegistration, Waiter,
 };

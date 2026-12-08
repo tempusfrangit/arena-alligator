@@ -54,7 +54,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use arena_alligator::{
-    AsyncBuddyArena, AsyncFixedArena, BuddyArena, BuddyGeometry, Buffer, FixedArena,
+    AsyncBuddyArena, AsyncElasticBuddyArena, AsyncElasticFixedArena, AsyncFixedArena, BuddyArena,
+    BuddyGeometry, Buffer, ElasticBuddyArena, ElasticFixedArena, ElasticPolicy, FixedArena,
+    PageSize,
 };
 use bytes::{BufMut, Bytes};
 
@@ -390,6 +392,10 @@ trait SoakArena: Clone + Send + Sync + 'static {
     fn snapshot(&self) -> Snapshot;
     /// Whether a free slot or block large enough for `order` exists now.
     fn serves_order(&self, order: usize) -> bool;
+    /// Expected total minimum-unit count returned by `allocate_fully`.
+    fn expected_units(&self, units: usize) -> usize {
+        units
+    }
     /// Allocate all capacity in minimum units. For a buddy arena, also make sure
     /// that the whole arena is one block again. Returns the number of allocated
     /// units.
@@ -499,6 +505,258 @@ impl SoakArena for AsyncBuddyArena {
         drop(self.allocate(nz(self.total_size())).expect("whole arena"));
         let mut held = Vec::new();
         while let Ok(buf) = self.allocate(nz(UNIT)) {
+            held.push(buf);
+        }
+        held.len()
+    }
+}
+
+#[derive(Clone)]
+struct SoakElasticFixed {
+    arena: AsyncElasticFixedArena,
+    max_capacity: usize,
+}
+
+impl SoakArena for SoakElasticFixed {
+    const NAME: &'static str = "elastic-fixed";
+
+    fn build(units: usize) -> Self {
+        let max_rings = if units >= 4 { 4 } else { units.max(1) };
+        let base_slots = (units / max_rings).max(1);
+        let arena = ElasticFixedArena::with_slot_capacity(nz(base_slots), nz(UNIT), nz(max_rings))
+            .policy(
+                ElasticPolicy::new()
+                    .expand_threshold_bps(7_500)
+                    .quiesce_threshold_bps(5_000)
+                    .expand_backoff_ops(0)
+                    .min_ring_hold_ops(0),
+            )
+            .page_size(PageSize::Unknown)
+            .build_async()
+            .unwrap();
+        Self {
+            arena,
+            max_capacity: base_slots * max_rings * UNIT,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_capacity
+    }
+
+    fn pick_request(&self, _rng: &mut Rng) -> (usize, usize) {
+        (UNIT, 0)
+    }
+
+    fn alloc(&self, _len: usize) -> BoxFuture<'_, Buffer> {
+        Box::pin(self.arena.allocate_async())
+    }
+
+    fn try_alloc(&self, _len: usize) -> Option<Buffer> {
+        self.arena.allocate().ok()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let m = self.arena.metrics();
+        Snapshot {
+            allocations_ok: m.allocations_ok,
+            allocations_failed: m.allocations_failed,
+            frees: m.frees,
+            frozen: m.frozen,
+            spills: m.spills,
+            bytes_live: m.bytes_live,
+        }
+    }
+
+    fn serves_order(&self, _order: usize) -> bool {
+        self.arena.metrics().bytes_live < self.max_capacity
+    }
+
+    fn allocate_fully(&self) -> usize {
+        let mut held = Vec::new();
+        while let Ok(buf) = self.arena.allocate() {
+            held.push(buf);
+        }
+        held.len()
+    }
+}
+
+#[derive(Clone)]
+struct SoakElasticBuddy {
+    arena: AsyncElasticBuddyArena,
+    ring_size: usize,
+    max_order: usize,
+    max_capacity: usize,
+}
+
+impl SoakArena for SoakElasticBuddy {
+    const NAME: &'static str = "elastic-buddy";
+
+    fn build(units: usize) -> Self {
+        let max_rings = if units >= 4 { 2 } else { 1 };
+        let ring_units = (units / max_rings).max(1);
+        let ring_size = ring_units * UNIT;
+        let geo = BuddyGeometry::exact(nz(ring_size), nz(UNIT)).unwrap();
+        let max_order = geo.max_order();
+        let arena = ElasticBuddyArena::builder(geo, nz(max_rings))
+            .policy(
+                ElasticPolicy::new()
+                    .expand_threshold_bps(7_500)
+                    .quiesce_threshold_bps(5_000)
+                    .expand_backoff_ops(0)
+                    .min_ring_hold_ops(0),
+            )
+            .page_size(PageSize::Unknown)
+            .build_async()
+            .unwrap();
+        Self {
+            arena,
+            ring_size,
+            max_order,
+            max_capacity: ring_size * max_rings,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_capacity
+    }
+
+    fn pick_request(&self, rng: &mut Rng) -> (usize, usize) {
+        let order = rng.below(MAX_REQUEST_ORDER.min(self.max_order) as u64 + 1) as usize;
+        let size = UNIT << order;
+        let len = if order == 0 {
+            1 + rng.below(UNIT as u64) as usize
+        } else {
+            size / 2 + 1 + rng.below(size as u64 / 2) as usize
+        };
+        (len, order)
+    }
+
+    fn alloc(&self, len: usize) -> BoxFuture<'_, Buffer> {
+        Box::pin(async move { self.arena.allocate_async(nz(len)).await.unwrap() })
+    }
+
+    fn try_alloc(&self, len: usize) -> Option<Buffer> {
+        self.arena.allocate(nz(len)).ok()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let m = self.arena.metrics();
+        Snapshot {
+            allocations_ok: m.allocations_ok,
+            allocations_failed: m.allocations_failed,
+            frees: m.frees,
+            frozen: m.frozen,
+            spills: m.spills,
+            bytes_live: m.bytes_live,
+        }
+    }
+
+    fn serves_order(&self, order: usize) -> bool {
+        let m = self.arena.metrics();
+        m.largest_free_block >= (UNIT << order) || m.active_rings < m.max_rings
+    }
+
+    fn allocate_fully(&self) -> usize {
+        assert_eq!(self.arena.metrics().largest_free_block, self.ring_size);
+        drop(self.arena.allocate(nz(self.ring_size)).expect("whole ring"));
+        let mut held = Vec::new();
+        while let Ok(buf) = self.arena.allocate(nz(UNIT)) {
+            held.push(buf);
+        }
+        held.len()
+    }
+}
+
+#[derive(Clone)]
+struct SoakElasticBuddyScaled {
+    arena: AsyncElasticBuddyArena,
+    base_ring_size: usize,
+    max_order: usize,
+    total_units: usize,
+    max_capacity: usize,
+}
+
+impl SoakArena for SoakElasticBuddyScaled {
+    const NAME: &'static str = "elastic-buddy-scaled";
+
+    fn build(units: usize) -> Self {
+        // 3 scaled rings (coeff 2.0): base, 2*base, 4*base -> total = 7 * base.
+        let base_units = (units / 4).max(1);
+        let base_ring_size = base_units * UNIT;
+        let geo = BuddyGeometry::exact(nz(base_ring_size), nz(UNIT)).unwrap();
+        let arena = ElasticBuddyArena::builder(geo, nz(3))
+            .expansion_coefficient(2.0)
+            .policy(
+                ElasticPolicy::new()
+                    .expand_threshold_bps(7_500)
+                    .quiesce_threshold_bps(5_000)
+                    .expand_backoff_ops(0)
+                    .min_ring_hold_ops(0),
+            )
+            .page_size(PageSize::Unknown)
+            .build_async()
+            .unwrap();
+        let max_ring_size = base_ring_size * 4;
+        let max_order = (max_ring_size / UNIT).trailing_zeros() as usize;
+        let total_units = base_units * 7;
+        Self {
+            arena,
+            base_ring_size,
+            max_order,
+            total_units,
+            max_capacity: total_units * UNIT,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_capacity
+    }
+
+    fn expected_units(&self, _units: usize) -> usize {
+        self.total_units
+    }
+
+    fn pick_request(&self, rng: &mut Rng) -> (usize, usize) {
+        let order = rng.below(MAX_REQUEST_ORDER.min(self.max_order) as u64 + 1) as usize;
+        let size = UNIT << order;
+        let len = if order == 0 {
+            1 + rng.below(UNIT as u64) as usize
+        } else {
+            size / 2 + 1 + rng.below(size as u64 / 2) as usize
+        };
+        (len, order)
+    }
+
+    fn alloc(&self, len: usize) -> BoxFuture<'_, Buffer> {
+        Box::pin(async move { self.arena.allocate_async(nz(len)).await.unwrap() })
+    }
+
+    fn try_alloc(&self, len: usize) -> Option<Buffer> {
+        self.arena.allocate(nz(len)).ok()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let m = self.arena.metrics();
+        Snapshot {
+            allocations_ok: m.allocations_ok,
+            allocations_failed: m.allocations_failed,
+            frees: m.frees,
+            frozen: m.frozen,
+            spills: m.spills,
+            bytes_live: m.bytes_live,
+        }
+    }
+
+    fn serves_order(&self, order: usize) -> bool {
+        let m = self.arena.metrics();
+        m.largest_free_block >= (UNIT << order) || m.active_rings < m.max_rings
+    }
+
+    fn allocate_fully(&self) -> usize {
+        assert_eq!(self.arena.metrics().largest_free_block, self.base_ring_size);
+        let mut held = Vec::new();
+        while let Ok(buf) = self.arena.allocate(nz(UNIT)) {
             held.push(buf);
         }
         held.len()
@@ -733,7 +991,11 @@ fn soak_seed<A: SoakArena>(config: Config, seed: u64) {
     assert_eq!(m.frozen, ledger.frozen.load(Ordering::Relaxed));
     assert_eq!(m.spills, 0);
     assert!(m.allocations_failed >= ledger.sync_failed.load(Ordering::Relaxed));
-    assert_eq!(arena.allocate_fully(), config.units, "capacity lost");
+    assert_eq!(
+        arena.allocate_fully(),
+        arena.expected_units(config.units),
+        "capacity lost"
+    );
 
     if std::env::var_os("ARENA_SOAK_VERBOSE").is_some() {
         eprintln!(
@@ -770,4 +1032,22 @@ fn fixed_cancellation_soak() {
 #[cfg_attr(miri, ignore = "multi-threaded soak; too slow under Miri")]
 fn buddy_cancellation_soak() {
     soak::<AsyncBuddyArena>();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "multi-threaded soak; too slow under Miri")]
+fn elastic_fixed_cancellation_soak() {
+    soak::<SoakElasticFixed>();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "multi-threaded soak; too slow under Miri")]
+fn elastic_buddy_cancellation_soak() {
+    soak::<SoakElasticBuddy>();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "multi-threaded soak; too slow under Miri")]
+fn elastic_buddy_scaled_cancellation_soak() {
+    soak::<SoakElasticBuddyScaled>();
 }

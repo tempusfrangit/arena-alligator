@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::ops::Deref;
@@ -331,16 +330,60 @@ impl NotifyWaiters {
     }
 }
 
+/// Upper bound on buddy orders for any valid `usize` address space (`1 << order`
+/// must fit in `usize`). Used to score and sort buddy waiter orders strictly on
+/// the stack so wake delivery during OOM rollback never allocates.
+const MAX_STACK_BUDDY_ORDERS: usize = usize::BITS as usize;
+
+/// Stack-backed list of scored buddy orders returned by
+/// `NotifyWaitersInner::score_orders`.
+struct ScoredOrders {
+    orders: [usize; MAX_STACK_BUDDY_ORDERS],
+    len: usize,
+}
+
+impl ScoredOrders {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        &self.orders[..self.len]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> PartialEq<[usize; N]> for ScoredOrders {
+    fn eq(&self, other: &[usize; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+#[cfg(test)]
+impl core::fmt::Debug for ScoredOrders {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
 impl NotifyWaitersInner {
     // -- Buddy wake scoring --
 
-    fn score_orders(&self, freed_order: usize) -> Vec<usize> {
-        let max = freed_order.min(self.buddy_orders.len() - 1);
+    fn score_orders(&self, freed_order: usize) -> ScoredOrders {
+        // `NotifyWaiters::new` clamps `buddy_orders.len()` to `1..=usize::BITS`,
+        // so `max < MAX_STACK_BUDDY_ORDERS` always holds.
+        let max = freed_order
+            .min(self.buddy_orders.len() - 1)
+            .min(MAX_STACK_BUDDY_ORDERS - 1);
         let streak = self.streak_state.load(AtomicOrdering::Relaxed);
         let last_winner = (streak >> 32) as usize;
         let streak_count = streak as u32;
 
-        let mut candidates: Vec<(usize, u64)> = Vec::new();
+        let mut candidates = [(0usize, 0u64); MAX_STACK_BUDDY_ORDERS];
+        let mut len = 0usize;
 
         for order in 0..=max {
             let slot = &self.buddy_orders[order];
@@ -365,7 +408,8 @@ impl NotifyWaitersInner {
                 .saturating_sub((order as u64).saturating_mul(ORDER_BONUS_NS))
                 .saturating_sub((count as u64).saturating_mul(DEPTH_BONUS_NS));
 
-            candidates.push((order, effective_age));
+            candidates[len] = (order, effective_age);
+            len += 1;
         }
 
         // The order with the streak goes last and keeps its delivery. Without
@@ -373,9 +417,16 @@ impl NotifyWaitersInner {
         // the waiters of the other orders do not take the block.
         let last = (streak_count >= MAX_CONSECUTIVE).then_some(last_winner);
 
-        // Sort by effective_age ascending (lowest = oldest = highest priority)
-        candidates.sort_by_key(|&(order, age)| (last == Some(order), age));
-        candidates.into_iter().map(|(order, _)| order).collect()
+        // `sort_unstable_by_key` is in-place (zero heap allocation); including
+        // `order` as the final tie-breaker preserves deterministic ascending
+        // order on equal ages without needing allocating merge sort.
+        candidates[..len].sort_unstable_by_key(|&(order, age)| (last == Some(order), age, order));
+
+        let mut orders = [0usize; MAX_STACK_BUDDY_ORDERS];
+        for i in 0..len {
+            orders[i] = candidates[i].0;
+        }
+        ScoredOrders { orders, len }
     }
 
     fn update_streak(&self, winner_order: usize) {
@@ -425,7 +476,7 @@ impl NotifyWaitersInner {
         // candidate order goes without its delivery: the woken waiters can
         // take other blocks, and then the waiter of that order stays parked
         // while this block is free.
-        for order in candidates {
+        for &order in candidates.as_slice() {
             let mut queue = self.buddy_orders[order]
                 .queue
                 .lock()
@@ -759,6 +810,41 @@ where
     }
 }
 
+pub(crate) async fn allocate_with_waiter_counted<W, T, F>(
+    waiters: &W,
+    waiting: &AtomicUsize,
+    mut try_allocate: F,
+) -> T
+where
+    W: Waiter,
+    F: FnMut() -> Option<T>,
+{
+    // Uncontended fast path avoids touching `waiting` or registering.
+    if let Some(value) = try_allocate() {
+        return value;
+    }
+    loop {
+        let registration = waiters.register();
+        tokio::pin!(registration);
+        let _waiting = WaitingGuard::new(waiting);
+        registration.as_mut().prepare();
+        // Pair with `AtomicBitmap::free` (SeqCst), `wake_for_expand`, and
+        // `wake_on_provision_abort` so neither frees nor ring transitions can
+        // miss a parking waiter.
+        fence(Ordering::SeqCst);
+        if let Some(value) = try_allocate() {
+            registration.as_mut().revoke();
+            return value;
+        }
+        registration.as_mut().await;
+        let value = try_allocate();
+        registration.as_mut().consume();
+        if let Some(value) = value {
+            return value;
+        }
+    }
+}
+
 /// Counts one allocation call in `waiting` for the time that the call can be
 /// parked.
 struct WaitingGuard<'a>(&'a AtomicUsize);
@@ -925,6 +1011,147 @@ impl<W> Deref for AsyncBuddyArena<W> {
 impl<W> fmt::Debug for AsyncBuddyArena<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncBuddyArena")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AsyncElasticFixedArena
+// ---------------------------------------------------------------------------
+
+/// Async-capable wrapper around [`ElasticFixedArena`](crate::ElasticFixedArena).
+///
+/// Created via
+/// [`ElasticFixedArenaBuilder::build_async()`](crate::ElasticFixedArenaBuilder::build_async).
+/// [`allocate_async()`](AsyncElasticFixedArena::allocate_async) probes open
+/// rings, expands up to `max_rings` on utilization or exhaustion, and only
+/// parks on the shared waiter once all configured rings are full (or while
+/// provisioning is in flight). Sync methods remain accessible through
+/// `Deref<Target = ElasticFixedArena>`.
+pub struct AsyncElasticFixedArena<W = NotifyWaiters> {
+    inner: crate::ElasticFixedArena,
+    waiters: Arc<W>,
+}
+
+impl<W> AsyncElasticFixedArena<W> {
+    pub(crate) fn new(inner: crate::ElasticFixedArena, waiters: Arc<W>) -> Self {
+        Self { inner, waiters }
+    }
+}
+
+impl<W: Waiter> AsyncElasticFixedArena<W> {
+    /// Allocate a buffer, expanding rings up to `max_rings` and waiting
+    /// asynchronously only if all rings are full or provisioning is in flight.
+    ///
+    /// Returns once a slot becomes available. The ring bitmaps remain the
+    /// source of truth; notifications from releases and ring expansions are
+    /// hints to retry.
+    pub async fn allocate_async(&self) -> Buffer {
+        allocate_with_waiter_counted(self.waiters.as_ref(), self.inner.waiting(), || {
+            self.inner.allocate().ok()
+        })
+        .await
+    }
+}
+
+// Manual `Clone` avoids adding a `W: Clone` bound that would otherwise cause
+// `.clone()` to resolve through `Deref` to `ElasticFixedArena`.
+impl<W> Clone for AsyncElasticFixedArena<W> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            waiters: Arc::clone(&self.waiters),
+        }
+    }
+}
+
+impl<W> Deref for AsyncElasticFixedArena<W> {
+    type Target = crate::ElasticFixedArena;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<W> fmt::Debug for AsyncElasticFixedArena<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncElasticFixedArena")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AsyncElasticBuddyArena
+// ---------------------------------------------------------------------------
+
+/// Async-capable wrapper around [`ElasticBuddyArena`](crate::ElasticBuddyArena).
+///
+/// Created via
+/// [`ElasticBuddyArenaBuilder::build_async()`](crate::ElasticBuddyArenaBuilder::build_async).
+/// [`allocate_async()`](AsyncElasticBuddyArena::allocate_async) probes open
+/// rings, expands up to `max_rings` on utilization or fragmentation, and only
+/// parks on the shared per-order waiter once no ring can satisfy the request.
+/// Requests larger than [`ElasticBuddyArena::max_ring_size()`](crate::ElasticBuddyArena::max_ring_size)
+/// fail fast with [`AllocError::RequestTooLarge`](crate::AllocError::RequestTooLarge).
+/// Sync methods remain accessible through `Deref<Target = ElasticBuddyArena>`.
+pub struct AsyncElasticBuddyArena<W = NotifyWaiters> {
+    inner: crate::ElasticBuddyArena,
+    waiters: Arc<W>,
+}
+
+impl<W> AsyncElasticBuddyArena<W> {
+    pub(crate) fn new(inner: crate::ElasticBuddyArena, waiters: Arc<W>) -> Self {
+        Self { inner, waiters }
+    }
+}
+
+impl<W: BuddyWaiter> AsyncElasticBuddyArena<W> {
+    /// Allocate a buffer of at least `len` bytes, expanding rings up to
+    /// `max_rings` and waiting asynchronously only if all rings are full or
+    /// fragmented for the requested order.
+    ///
+    /// Returns [`AllocError::RequestTooLarge`](crate::AllocError::RequestTooLarge)
+    /// immediately when `len` exceeds the largest configured ring size: no free
+    /// or expansion could ever satisfy it.
+    pub async fn allocate_async(
+        &self,
+        len: core::num::NonZeroUsize,
+    ) -> Result<Buffer, crate::AllocError> {
+        let Some(order) = self.inner.order_for_max_ring(len.get()) else {
+            return self.inner.allocate(len);
+        };
+        Ok(
+            allocate_with_buddy_waiter(self.waiters.as_ref(), self.inner.waiting(), order, || {
+                self.inner.allocate(len).ok()
+            })
+            .await,
+        )
+    }
+}
+
+// Same reason as `AsyncElasticFixedArena`.
+impl<W> Clone for AsyncElasticBuddyArena<W> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            waiters: Arc::clone(&self.waiters),
+        }
+    }
+}
+
+impl<W> Deref for AsyncElasticBuddyArena<W> {
+    type Target = crate::ElasticBuddyArena;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<W> fmt::Debug for AsyncElasticBuddyArena<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncElasticBuddyArena")
             .field("inner", &self.inner)
             .finish()
     }
