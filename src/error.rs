@@ -41,6 +41,10 @@ pub enum BuildError {
     NullPointer,
     /// Elastic ring policy parameters are out of range or inconsistent.
     InvalidElasticPolicy,
+    /// Backing memory or metadata allocation returned out-of-memory.
+    OutOfMemory,
+    /// A custom elastic ring provisioning callback returned an error.
+    ProviderFailed,
 }
 
 impl fmt::Display for BuildError {
@@ -64,6 +68,8 @@ impl fmt::Display for BuildError {
             BuildError::InvalidElasticPolicy => {
                 write!(f, "invalid elastic ring policy thresholds")
             }
+            BuildError::OutOfMemory => write!(f, "arena memory allocation failed (out of memory)"),
+            BuildError::ProviderFailed => write!(f, "custom ring provisioning callback failed"),
         }
     }
 }

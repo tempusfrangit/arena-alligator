@@ -15,6 +15,8 @@ mod async_raw;
 #[cfg(feature = "hazmat-raw-access")]
 mod raw_region;
 
+#[cfg(feature = "hazmat-raw-access")]
+pub use crate::elastic::RawElasticFixedArena;
 #[cfg(all(feature = "hazmat-raw-access", feature = "async-alloc"))]
 pub use async_raw::{AsyncRawBuddyArena, AsyncRawFixedArena};
 #[cfg(feature = "hazmat-raw-access")]

@@ -15,7 +15,7 @@ bytes = { version = "1.9", default-features = false }
 libc = { version = "0.2", optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 tracing = { version = "0.1", default-features = false }
-zeroize = { version = "1", default-features = false }
+zeroize = { version = "1.4.1", default-features = false }
 
 [dev-dependencies]
 criterion = "0.5"

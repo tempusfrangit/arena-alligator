@@ -79,10 +79,19 @@ pub(crate) fn prefault_region(ptr: *mut u8, len: usize, page_size: usize) {
 
 /// Zeroize a region of memory using the `zeroize` crate.
 ///
+/// Scrubs through `[MaybeUninit<u8>]` so cold backing memory that has never
+/// been initialized can be zeroed without violating Rust's slice validity rules.
 /// Compiler-guaranteed not to be elided, unlike `ptr::write_bytes`.
-pub(crate) fn zeroize_region(ptr: *mut u8, len: usize) {
-    // SAFETY: caller guarantees ptr..ptr+len is a valid, exclusively-owned allocation.
-    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+///
+/// # Safety
+///
+/// Caller guarantees `ptr..ptr+len` is valid for writes for `len` bytes and
+/// exclusively owned for the duration of this call.
+pub(crate) unsafe fn zeroize_region(ptr: *mut u8, len: usize) {
+    // SAFETY: caller guarantees `ptr..ptr+len` is valid for writes and
+    // exclusively owned; `MaybeUninit<u8>` has no initialization requirement.
+    let slice =
+        unsafe { core::slice::from_raw_parts_mut(ptr.cast::<core::mem::MaybeUninit<u8>>(), len) };
     zeroize::Zeroize::zeroize(slice);
 }
 
@@ -276,9 +285,149 @@ pub(crate) struct ArenaInner {
     /// `init_policy == Zero`. Write-once: return path sets bits, alloc
     /// path only reads.
     pub(crate) zeroed_bitmap: Option<AtomicBitmap>,
+    /// Optional per-ring user metadata attached by a custom elastic provider.
+    pub(crate) meta: Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>,
     dealloc: crate::dealloc::ErasedDealloc,
     #[cfg(feature = "async-alloc")]
     pub(crate) wake_handle: Option<crate::async_alloc::WakeHandle>,
+}
+
+impl ArenaInner {
+    /// Allocate a fixed-slot backing ring on the heap using a fallible path
+    /// (returning `Err(BuildError::OutOfMemory)` on null instead of aborting).
+    pub(crate) fn new_heap_fallible(
+        slot_count: usize,
+        slot_capacity: usize,
+        alignment: usize,
+        auto_spill: bool,
+        init_policy: InitPolicy,
+        page_size: Option<usize>,
+        #[cfg(feature = "async-alloc")] wake_handle: Option<crate::async_alloc::WakeHandle>,
+    ) -> Result<Self, BuildError> {
+        let total_size = slot_count
+            .checked_mul(slot_capacity)
+            .ok_or(BuildError::SizeOverflow)?;
+        let layout =
+            Layout::from_size_align(total_size, alignment).map_err(|_| BuildError::SizeOverflow)?;
+
+        let bitmap = AtomicBitmap::try_new(slot_count)?;
+        let zeroed_bitmap = match init_policy {
+            InitPolicy::Zero => Some(AtomicBitmap::try_new_empty(slot_count)?),
+            InitPolicy::Uninit => None,
+        };
+        let dealloc =
+            crate::dealloc::ErasedDealloc::try_new(crate::dealloc::HeapDealloc::new(layout))
+                .map_err(|_| BuildError::OutOfMemory)?;
+
+        // SAFETY: `total_size > 0` because `slot_count > 0` and `slot_capacity > 0`.
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        if ptr.is_null() {
+            return Err(BuildError::OutOfMemory);
+        }
+
+        if let Some(ps) = page_size {
+            prefault_region(ptr, total_size, ps);
+        }
+
+        Ok(Self {
+            ptr,
+            total_size,
+            slot_capacity,
+            slot_count,
+            bitmap,
+            auto_spill,
+            init_policy,
+            metrics: MetricsState::new(total_size),
+            zeroed_bitmap,
+            meta: None,
+            dealloc,
+            #[cfg(feature = "async-alloc")]
+            wake_handle,
+        })
+    }
+
+    /// Construct a fixed-slot backing ring from caller-provisioned memory.
+    ///
+    /// Never prefaults caller memory. If metadata allocation fails, releases
+    /// `ptr..ptr+len` via `dealloc` before returning `Err`.
+    ///
+    /// # Safety
+    ///
+    /// Caller guarantees `ptr..ptr+len` is valid, exclusively owned, properly
+    /// aligned, and matches `dealloc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn new_raw_erased(
+        ptr: *mut u8,
+        len: usize,
+        slot_count: usize,
+        slot_capacity: usize,
+        auto_spill: bool,
+        init_policy: InitPolicy,
+        dealloc: crate::dealloc::ErasedDealloc,
+        meta: Option<alloc::boxed::Box<dyn core::any::Any + Send + Sync>>,
+        #[cfg(feature = "async-alloc")] wake_handle: Option<crate::async_alloc::WakeHandle>,
+    ) -> Result<Self, BuildError> {
+        let bitmap = match AtomicBitmap::try_new(slot_count) {
+            Ok(bm) => bm,
+            Err(err) => {
+                drop(meta);
+                // SAFETY: caller transferred ownership of `ptr..ptr+len` and `dealloc`.
+                unsafe { dealloc.dealloc(ptr, len) };
+                return Err(err);
+            }
+        };
+        let zeroed_bitmap = match init_policy {
+            InitPolicy::Zero => match AtomicBitmap::try_new_empty(slot_count) {
+                Ok(bm) => Some(bm),
+                Err(err) => {
+                    drop(meta);
+                    // SAFETY: same ownership release on metadata OOM.
+                    unsafe { dealloc.dealloc(ptr, len) };
+                    return Err(err);
+                }
+            },
+            InitPolicy::Uninit => None,
+        };
+
+        Ok(Self {
+            ptr,
+            total_size: len,
+            slot_capacity,
+            slot_count,
+            bitmap,
+            auto_spill,
+            init_policy,
+            metrics: MetricsState::new(slot_count * slot_capacity),
+            zeroed_bitmap,
+            meta,
+            dealloc,
+            #[cfg(feature = "async-alloc")]
+            wake_handle,
+        })
+    }
+
+    /// Zero a freshly claimed slot if `InitPolicy::Zero` is enabled and the
+    /// slot has never been return-scrubbed.
+    ///
+    /// # Safety
+    ///
+    /// Caller must exclusively own `slot_idx`.
+    #[inline]
+    pub(crate) unsafe fn zero_if_cold(&self, slot_idx: usize) {
+        if self.init_policy == InitPolicy::Zero
+            && let Some(ref zeroed_bm) = self.zeroed_bitmap
+            && !zeroed_bm.is_free(slot_idx)
+        {
+            let offset = slot_idx * self.slot_capacity;
+            // SAFETY: caller exclusively owns `slot_idx`; `offset + slot_capacity <= total_size`.
+            unsafe { zeroize_region(self.ptr.add(offset), self.slot_capacity) };
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ring_meta<M: 'static>(&self) -> Option<&M> {
+        self.meta.as_deref()?.downcast_ref::<M>()
+    }
 }
 
 // SAFETY: Buffer discipline enforces exclusive access per slot:
@@ -290,6 +439,9 @@ unsafe impl Sync for ArenaInner {}
 
 impl Drop for ArenaInner {
     fn drop(&mut self) {
+        // Drop caller metadata (e.g. RDMA `ibv_mr` or DMA registrations)
+        // BEFORE releasing backing memory via `Dealloc::dealloc`.
+        self.meta = None;
         // SAFETY: ErasedDealloc::dealloc is called exactly once (here).
         // We take ownership via core::mem::replace to avoid double-drop.
         unsafe {
@@ -538,22 +690,26 @@ impl<D: crate::dealloc::Dealloc, Mode> RawBackedFixedArenaBuilder<D, Mode> {
 
         let (slot_count, slot_capacity) = self.spec.resolve(self.len, self.config.alignment)?;
 
+        let bitmap = AtomicBitmap::try_new(slot_count)?;
         let zeroed_bitmap = match self.config.init_policy {
-            InitPolicy::Zero => Some(AtomicBitmap::new_empty(slot_count)),
+            InitPolicy::Zero => Some(AtomicBitmap::try_new_empty(slot_count)?),
             InitPolicy::Uninit => None,
         };
+        let dealloc = crate::dealloc::ErasedDealloc::try_new(self.dealloc)
+            .map_err(|_| BuildError::OutOfMemory)?;
 
         let inner = ArenaInner {
             ptr: self.ptr,
             total_size: self.len,
             slot_capacity,
             slot_count,
-            bitmap: AtomicBitmap::new(slot_count),
+            bitmap,
             auto_spill: self.config.auto_spill,
             init_policy: self.config.init_policy,
             metrics: MetricsState::new(slot_count * slot_capacity),
             zeroed_bitmap,
-            dealloc: crate::dealloc::ErasedDealloc::new(self.dealloc),
+            meta: None,
+            dealloc,
             #[cfg(feature = "async-alloc")]
             wake_handle,
         };
@@ -792,38 +948,16 @@ impl<Mode> FixedArenaBuilder<Mode> {
         let aligned_capacity =
             align_up(slot_capacity, self.config.alignment).ok_or(BuildError::SizeOverflow)?;
 
-        let total_size = slot_count
-            .checked_mul(aligned_capacity)
-            .ok_or(BuildError::SizeOverflow)?;
-
-        let layout = Layout::from_size_align(total_size, self.config.alignment)
-            .map_err(|_| BuildError::SizeOverflow)?;
-
-        // SAFETY: layout has non-zero size (slot_count > 0, aligned_capacity > 0).
-        let ptr = unsafe { alloc::alloc::alloc(layout) };
-        if ptr.is_null() {
-            alloc::alloc::handle_alloc_error(layout);
-        }
-
-        let zeroed_bitmap = match self.config.init_policy {
-            InitPolicy::Zero => Some(AtomicBitmap::new_empty(slot_count)),
-            InitPolicy::Uninit => None,
-        };
-
-        let inner = ArenaInner {
-            ptr,
-            total_size,
-            slot_capacity: aligned_capacity,
+        let inner = ArenaInner::new_heap_fallible(
             slot_count,
-            bitmap: AtomicBitmap::new(slot_count),
-            auto_spill: self.config.auto_spill,
-            init_policy: self.config.init_policy,
-            metrics: MetricsState::new(total_size),
-            zeroed_bitmap,
-            dealloc: crate::dealloc::ErasedDealloc::new(crate::dealloc::HeapDealloc::new(layout)),
+            aligned_capacity,
+            self.config.alignment,
+            self.config.auto_spill,
+            self.config.init_policy,
+            None,
             #[cfg(feature = "async-alloc")]
             wake_handle,
-        };
+        )?;
 
         Ok(FixedArena {
             inner: Arc::new(inner),
@@ -1034,7 +1168,7 @@ impl FixedArenaBuilder<HazmatRaw> {
     }
 }
 
-fn align_up(value: usize, alignment: usize) -> Option<usize> {
+pub(crate) fn align_up(value: usize, alignment: usize) -> Option<usize> {
     let rounded = value.checked_add(alignment - 1)?;
     Some(rounded & !(alignment - 1))
 }

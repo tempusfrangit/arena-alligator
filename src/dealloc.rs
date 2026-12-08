@@ -72,6 +72,29 @@ pub(crate) struct ErasedDealloc {
 unsafe impl Send for ErasedDealloc {}
 unsafe impl Sync for ErasedDealloc {}
 
+/// Fallibly allocate a `Box<T>` on stable Rust without aborting on OOM.
+///
+/// Returns `Err(value)` if the global allocator returns null so callers can
+/// run cleanup (such as releasing an already-acquired backing region).
+pub(crate) fn try_box<T>(value: T) -> Result<Box<T>, T> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        // Zero-sized `Box::new` does not invoke the global allocator.
+        return Ok(Box::new(value));
+    }
+    // SAFETY: `layout.size() > 0` and `Layout::new::<T>()` has valid alignment.
+    let raw = unsafe { alloc::alloc::alloc(layout) } as *mut T;
+    if raw.is_null() {
+        return Err(value);
+    }
+    // SAFETY: `raw` is non-null, aligned for `T`, and uniquely owned via the
+    // global allocator with `Layout::new::<T>()`, matching `Box::from_raw`.
+    unsafe {
+        raw.write(value);
+        Ok(Box::from_raw(raw))
+    }
+}
+
 impl ErasedDealloc {
     /// Erase a concrete `D: Dealloc` into a function pointer + data pair.
     ///
@@ -79,8 +102,18 @@ impl ErasedDealloc {
     /// box is a no-op allocation; for sized types like `HeapDealloc`
     /// it stores the `Layout` on the heap once at construction time.
     pub(crate) fn new<D: Dealloc>(dealloc: D) -> Self {
+        match Self::try_new(dealloc) {
+            Ok(erased) => erased,
+            Err(_) => alloc::alloc::handle_alloc_error(Layout::new::<D>()),
+        }
+    }
+
+    /// Fallibly erase a concrete `D: Dealloc`, returning `Err(dealloc)` on OOM
+    /// so callers still own `dealloc` to release an already-acquired backing
+    /// region.
+    pub(crate) fn try_new<D: Dealloc>(dealloc: D) -> Result<Self, D> {
         unsafe fn drop_fn<D: Dealloc>(data: NonNull<()>, ptr: *mut u8, len: usize) {
-            // SAFETY: new pairs this pointer with the functions for the boxed D.
+            // SAFETY: try_new pairs this pointer with the functions for the boxed D.
             let dealloc = unsafe { *Box::from_raw(data.cast::<D>().as_ptr()) };
             unsafe { dealloc.dealloc(ptr, len) };
         }
@@ -90,12 +123,13 @@ impl ErasedDealloc {
             unsafe { drop(Box::from_raw(data.cast::<D>().as_ptr())) };
         }
 
-        let data = NonNull::from(Box::leak(Box::new(dealloc))).cast();
-        Self {
+        let boxed = try_box(dealloc)?;
+        let data = NonNull::from(Box::leak(boxed)).cast();
+        Ok(Self {
             data,
             drop_fn: drop_fn::<D>,
             free_fn: free_fn::<D>,
-        }
+        })
     }
 
     /// A no-op sentinel used as a replacement value in Drop impls

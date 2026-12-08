@@ -71,6 +71,7 @@ pub(crate) enum TeardownWake {
         wake_handle: crate::async_alloc::WakeHandle,
         waiting: Arc<AtomicUsize>,
     },
+    #[allow(dead_code)]
     Buddy {
         wake_handle: crate::async_alloc::BuddyWakeHandle,
         waiting: Arc<AtomicUsize>,
@@ -302,7 +303,6 @@ impl<R: ElasticRing> ManagedRing<R> {
 
     /// Returns `true` when at least one expansion ring (`alloc_top >= 1`) is
     /// currently `Allocating` and therefore eligible to quiesce.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn has_quiesce_candidate(&self) -> bool {
         self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) > 0
@@ -1025,6 +1025,7 @@ impl<R: ElasticRing> RingController<R> {
     /// using per-slot [`SlotEntrant`](crate::elastic::slot::SlotEntrant)
     /// guards, skipping any slot that concurrently transitions out of
     /// `Allocating`.
+    #[allow(dead_code)]
     pub(crate) fn fold_active<T: Copy>(
         &self,
         mut acc: T,
