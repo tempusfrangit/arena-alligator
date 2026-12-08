@@ -725,7 +725,7 @@ fn init_policy_zero_partial_split_coalesce_and_warm_cold_reuse() {
     drop(warm);
 
     // 3. Allocate full 2048B on ring 0: sub-block [0..512] is marked zeroed,
-    //    but [512..2048] is STILL cold 0xCC — `zero_if_cold` MUST detect that
+    //    but [512..2048] is STILL cold 0xCC; `zero_if_cold` MUST detect that
     //    the full range is not zeroed and clear all 2048 bytes!
     let mut full = arena.allocate(nz(2048)).unwrap();
     {

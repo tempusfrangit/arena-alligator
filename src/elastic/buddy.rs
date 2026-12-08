@@ -88,6 +88,8 @@ pub struct ElasticBuddyMetrics {
     pub quiesces: u64,
     /// Cumulative quiesced rings whose backing memory has dropped.
     pub drops: u64,
+    /// Cumulative ring provisioning failures (provider errors and metadata OOM).
+    pub provision_failures: u64,
     /// Cumulative successful arena-backed allocations across all rings.
     pub allocations_ok: u64,
     /// Cumulative failed allocation attempts (`ArenaFull` or `RequestTooLarge`).
@@ -337,7 +339,7 @@ struct ElasticBuddyInner {
 /// under `expansion_coefficient > 1.0`. Requests exceeding the largest ring's
 /// capacity fail fast with [`AllocError::RequestTooLarge`].
 ///
-/// Cheap to clone — clones share the same controller and backing rings.
+/// Cheap to clone; clones share the same controller and backing rings.
 #[derive(Clone)]
 pub struct ElasticBuddyArena {
     inner: Arc<ElasticBuddyInner>,
@@ -411,6 +413,7 @@ impl ElasticBuddyArena {
             reopens: rm.reopens,
             quiesces: rm.quiesces,
             drops: rm.drops,
+            provision_failures: rm.provision_failures,
             allocations_ok: self.inner.agg.allocations_ok.load(Ordering::Relaxed) as u64,
             allocations_failed: self.inner.agg.allocations_failed.load(Ordering::Relaxed) as u64,
             frees: self.inner.agg.frees.load(Ordering::Relaxed) as u64,
@@ -748,6 +751,12 @@ impl<Mode> ElasticBuddyArenaBuilder<Mode> {
 
     /// Set the page size used for prefaulting self-allocated rings.
     ///
+    /// Defaults to [`PageSize::Auto`], which synchronously touches every page
+    /// of each newly provisioned ring inside `allocate()` (matching
+    /// [`BuddyArena::builder()`](crate::BuddyArenaBuilder::build)). Pass
+    /// [`PageSize::Unknown`] to skip synchronous prefaulting during runtime
+    /// expansion.
+    ///
     /// Ignored when a custom provisioning callback is supplied via
     /// [`with_provider()`](Self::with_provider).
     pub fn page_size(mut self, policy: PageSize) -> Self {
@@ -767,8 +776,12 @@ impl<Mode> ElasticBuddyArenaBuilder<Mode> {
     /// Ring `i`'s total size is `ceil(total_size(i - 1) * coeff)` snapped up to
     /// the next valid power-of-two multiple of `min_block_size` (preserving
     /// `min_block_size`, `alignment`, and `exact`/`nearest` capacity-capping
-    /// semantics). All geometries `0..max_rings` are validated up front at
-    /// `build()` time. Default: `1.0`.
+    /// semantics). Because buddy ring sizes are powers of two, any coefficient
+    /// in `(1.0, 2.0]` doubles each subsequent ring. Because active rings form
+    /// a contiguous prefix `0..=alloc_top`, a request larger than the currently
+    /// open rings opens intermediate rings in order until a ring large enough
+    /// to satisfy it is active. All geometries `0..max_rings` are validated up
+    /// front at `build()` time. Default: `1.0`.
     pub fn expansion_coefficient(mut self, coeff: f64) -> Self {
         self.expansion_coefficient = coeff;
         self
@@ -780,7 +793,13 @@ impl<Mode> ElasticBuddyArenaBuilder<Mode> {
     /// Caller-provisioned rings are never prefaulted by the arena. Per-ring
     /// metadata `M` returned in [`RingRegion::meta`] is readable in O(1) via
     /// [`Buffer::ring_meta()`] (and `RawRegion::ring_meta()` with
-    /// `hazmat-raw-access`).
+    /// `hazmat-raw-access`) and is guaranteed to drop before [`Dealloc::dealloc`]
+    /// runs.
+    ///
+    /// `provider` may be called multiple times for the same
+    /// [`RingSpec::ring_index`] after an earlier ring at that index has
+    /// quiesced and finished deallocating. [`Dealloc::dealloc`] runs on
+    /// whichever thread drops the final reference keeping that ring alive.
     ///
     /// # Safety
     ///
