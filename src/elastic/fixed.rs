@@ -84,6 +84,8 @@ pub struct ElasticFixedMetrics {
     pub quiesces: u64,
     /// Cumulative quiesced rings whose backing memory has dropped.
     pub drops: u64,
+    /// Cumulative ring provisioning failures (provider errors and metadata OOM).
+    pub provision_failures: u64,
     /// Cumulative successful arena-backed allocations across all rings.
     pub allocations_ok: u64,
     /// Cumulative failed allocation attempts (`ArenaFull`).
@@ -248,7 +250,7 @@ struct ElasticFixedInner {
 /// their backing memory automatically via RAII once their last live
 /// [`Buffer`], `RawRegion`, or [`Bytes`](bytes::Bytes) is released.
 ///
-/// Cheap to clone — clones share the same controller and backing rings.
+/// Cheap to clone; clones share the same controller and backing rings.
 #[derive(Clone)]
 pub struct ElasticFixedArena {
     inner: Arc<ElasticFixedInner>,
@@ -373,6 +375,7 @@ impl ElasticFixedArena {
             reopens: rm.reopens,
             quiesces: rm.quiesces,
             drops: rm.drops,
+            provision_failures: rm.provision_failures,
             allocations_ok: self.inner.agg.allocations_ok.load(Ordering::Relaxed) as u64,
             allocations_failed: self.inner.agg.allocations_failed.load(Ordering::Relaxed) as u64,
             frees: self.inner.agg.frees.load(Ordering::Relaxed) as u64,
@@ -590,6 +593,12 @@ impl<Mode> ElasticFixedArenaBuilder<Mode> {
 
     /// Set the page size used for prefaulting self-allocated rings.
     ///
+    /// Defaults to [`PageSize::Auto`], which synchronously touches every page
+    /// of each newly provisioned ring inside `allocate()` (matching
+    /// [`FixedArena::build()`](crate::FixedArenaBuilder::build)). Pass
+    /// [`PageSize::Unknown`] to skip synchronous prefaulting during runtime
+    /// expansion.
+    ///
     /// Ignored when a custom provisioning callback is supplied via
     /// [`with_provider()`](Self::with_provider).
     pub fn page_size(mut self, policy: PageSize) -> Self {
@@ -620,7 +629,13 @@ impl<Mode> ElasticFixedArenaBuilder<Mode> {
     /// Caller-provisioned rings are never prefaulted by the arena. Per-ring
     /// metadata `M` returned in [`RingRegion::meta`] is readable in O(1) via
     /// [`Buffer::ring_meta()`] (and `RawRegion::ring_meta()` with
-    /// `hazmat-raw-access`).
+    /// `hazmat-raw-access`) and is guaranteed to drop before [`Dealloc::dealloc`]
+    /// runs.
+    ///
+    /// `provider` may be called multiple times for the same
+    /// [`RingSpec::ring_index`] after an earlier ring at that index has
+    /// quiesced and finished deallocating. [`Dealloc::dealloc`] runs on
+    /// whichever thread drops the final reference keeping that ring alive.
     ///
     /// # Safety
     ///

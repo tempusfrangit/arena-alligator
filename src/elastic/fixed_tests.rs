@@ -945,3 +945,74 @@ fn ring_meta_drops_before_dealloc() {
     drop(arena);
     assert_eq!(events.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn default_page_size_auto_prefaults_expanded_rings() {
+    let arena = ElasticFixedArena::with_slot_capacity(nz(1), nz(4096), nz(2))
+        .policy(fast_policy().placement(PlacementPolicy::FirstFit))
+        .build()
+        .unwrap();
+    let b0 = arena.allocate().unwrap();
+    let b1 = arena.allocate().unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+    drop((b0, b1));
+    assert_eq!(arena.metrics().bytes_live, 0);
+}
+
+#[test]
+fn provider_failure_records_metric_and_backs_off_preemptive_expand() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let provider = move |spec: RingSpec| -> Result<RingRegion<HeapDealloc>, ()> {
+        if spec.ring_index == 1 {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            return Err(());
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        let nn = NonNull::new(ptr).ok_or(())?;
+        Ok(RingRegion {
+            ptr: nn,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    let arena = unsafe {
+        ElasticFixedArena::with_slot_capacity(nz(10), nz(64), nz(2))
+            .policy(
+                ElasticPolicy::new()
+                    .expand_threshold_bps(8_000)
+                    .quiesce_threshold_bps(5_000)
+                    .burst_override_bps(9_500)
+                    .expand_backoff_ops(16)
+                    .min_ring_hold_ops(0)
+                    .placement(PlacementPolicy::FirstFit),
+            )
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+            .build()
+            .unwrap()
+    };
+
+    // Hold 7/10 slots (70%).
+    let mut held: Vec<_> = (0..7).map(|_| arena.allocate().unwrap()).collect();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 8th slot crosses 80% -> provider called once, fails, arms backoff(16).
+    let b8 = arena.allocate().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(arena.metrics().provision_failures, 1);
+
+    // Next 5 alloc+drop cycles at 80% (< 95% burst override) stay inside
+    // backoff and do NOT re-invoke the failing provider.
+    drop(b8);
+    for _ in 0..5 {
+        let b = arena.allocate().unwrap();
+        drop(b);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(arena.metrics().provision_failures, 1);
+    held.clear();
+}

@@ -11,7 +11,12 @@ use crate::error::BuildError;
 
 /// Geometry and alignment requirements passed to a custom ring provisioning
 /// callback when allocating an elastic ring.
+///
+/// A custom provider may be called more than once for the same `ring_index`
+/// over the arena's lifetime whenever a ring quiesces, finishes deallocating,
+/// and is later re-provisioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RingSpec {
     /// Zero-based ring index (`0..max_rings`).
     pub ring_index: usize,
@@ -37,8 +42,10 @@ pub struct RingRegion<D: Dealloc, M: Send + Sync + 'static = ()> {
     /// Length of the backing region in bytes (must be `>= spec.total_size`).
     pub len: usize,
     /// Deallocator called once when the ring drops (after all allocations are
-    /// released and scrubbed under `InitPolicy::Zero`), or immediately if the
-    /// returned region fails alignment/length validation.
+    /// released, scrubbed under `InitPolicy::Zero`, and `meta` has been
+    /// dropped), or immediately if the returned region fails alignment/length
+    /// validation. Runs on whichever thread drops the final reference keeping
+    /// the ring alive (`Buffer`, `Bytes`, `RawRegion`, or the arena).
     pub dealloc: D,
     /// Per-ring metadata (default `()`), stored once on the ring inner and
     /// readable in O(1) from [`Buffer::ring_meta`](crate::Buffer::ring_meta)
