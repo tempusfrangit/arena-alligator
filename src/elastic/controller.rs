@@ -575,7 +575,6 @@ impl<R: ElasticRing> RingController<R> {
 
     /// Total capacity of currently `Allocating` rings (`0..=alloc_top`) in policy
     /// units.
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn active_capacity(&self) -> usize {
         self.prefix_cap[self.alloc_top()]

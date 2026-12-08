@@ -640,6 +640,16 @@ impl ElasticBuddyArena {
                 .provision_ring(idx, live, Arc::clone(&self.inner.agg), weak)
         };
 
+        #[cfg(not(loom))]
+        const TRANSIENT_SPLIT_REPROBES: usize = 8;
+        #[cfg(loom)]
+        const TRANSIENT_SPLIT_REPROBES: usize = 0;
+
+        let req_block = len
+            .get()
+            .max(self.inner.config.min_block_size)
+            .next_power_of_two();
+        let mut split_reprobes = TRANSIENT_SPLIT_REPROBES;
         let mut retries = self.inner.controller.max_rings();
         loop {
             match self.inner.controller.probe_alloc(|managed| {
@@ -676,6 +686,25 @@ impl ElasticBuddyArena {
                     });
                 }
                 Err(observed_top) => {
+                    // A concurrent `split_down_raw` or `free_and_coalesce`
+                    // briefly hides a large block from the bitmaps while
+                    // publishing its children or merged parent. When active
+                    // rings clearly have ample free capacity and can hold
+                    // `req_block`, spin-reprobe briefly before triggering a
+                    // `FullAt` ring expansion or false `ArenaFull`.
+                    if split_reprobes > 0
+                        && req_block <= self.inner.config.geometries[observed_top].total_size()
+                        && self
+                            .inner
+                            .controller
+                            .active_capacity()
+                            .saturating_sub(self.inner.controller.total_live())
+                            >= req_block.saturating_mul(2)
+                    {
+                        split_reprobes -= 1;
+                        core::hint::spin_loop();
+                        continue;
+                    }
                     if retries == 0 {
                         self.inner
                             .agg

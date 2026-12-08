@@ -1225,3 +1225,52 @@ fn buddy_ring_meta_drops_before_dealloc() {
     drop(arena);
     assert_eq!(events.load(Ordering::SeqCst), 2);
 }
+
+#[cfg(all(feature = "std", not(miri)))]
+#[test]
+fn concurrent_buddy_split_merge_avoids_false_expansion_and_arena_full() {
+    for max_rings in [1usize, 4] {
+        let geo = BuddyGeometry::exact(nz(1024 * 1024), nz(64)).unwrap();
+        let arena = ElasticBuddyArena::builder(geo, nz(max_rings))
+            .policy(ElasticPolicy::new().placement(PlacementPolicy::FirstFit))
+            .page_size(PageSize::Unknown)
+            .build()
+            .unwrap();
+
+        let threads = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let full_errors = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let a = arena.clone();
+            let b = Arc::clone(&barrier);
+            let errs = Arc::clone(&full_errors);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..500 {
+                    match a.allocate(nz(64)) {
+                        Ok(buf) => drop(buf),
+                        Err(AllocError::ArenaFull) => {
+                            errs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(other) => panic!("unexpected error: {other:?}"),
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let m = arena.metrics();
+        assert_eq!(m.bytes_live, 0);
+        assert_eq!(
+            full_errors.load(Ordering::Relaxed),
+            0,
+            "unexpected false ArenaFull with max_rings={max_rings}: metrics={m:?}"
+        );
+        assert_eq!(
+            m.expansions, 0,
+            "unexpected false ring expansion with max_rings={max_rings}: metrics={m:?}"
+        );
+    }
+}
