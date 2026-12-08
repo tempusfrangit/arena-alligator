@@ -70,7 +70,9 @@ impl Allocation {
                 if let Some(wake_handle) = &r.inner.wake_handle {
                     wake_handle.wake();
                 }
-                r.maybe_quiesce();
+                if ring.has_quiesce_candidate() {
+                    r.maybe_quiesce();
+                }
             }
             Self::Buddy {
                 ref inner,

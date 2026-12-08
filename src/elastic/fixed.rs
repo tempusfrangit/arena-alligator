@@ -267,8 +267,8 @@ impl fmt::Debug for ElasticFixedArena {
 /// RAII rollback guard for a claimed fixed slot across post-claim work
 /// (`zero_if_cold`, `maybe_preemptive_expand`).
 ///
-/// Reclaims the slot on unwind WITHOUT invoking `Waiter::wake` so a
-/// repeat-panicking waiter callback cannot trigger a double-panic abort.
+/// Publishes the slot back to the bitmap on unwind and notifies waiters while
+/// containing any secondary custom-waiter panic so unwinding cannot abort.
 struct ClaimedSlotGuard {
     managed: ManuallyDrop<RingArc<ManagedRing<FixedRing>>>,
     slot_idx: usize,
@@ -317,7 +317,9 @@ impl Drop for ClaimedSlotGuard {
                 wake_handle.wake();
             }));
         }
-        ring.maybe_quiesce();
+        if managed.has_quiesce_candidate() {
+            ring.maybe_quiesce();
+        }
     }
 }
 

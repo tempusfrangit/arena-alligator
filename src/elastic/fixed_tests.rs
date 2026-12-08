@@ -896,3 +896,52 @@ fn init_policy_zero_warm_slot_rollback_on_provider_panic() {
     drop(recovered);
     assert_eq!(arena.metrics().bytes_live, 0);
 }
+
+#[test]
+fn ring_meta_drops_before_dealloc() {
+    let events = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    struct OrderMeta(Arc<core::sync::atomic::AtomicUsize>);
+    impl Drop for OrderMeta {
+        fn drop(&mut self) {
+            // Must observe `0` (meta drops BEFORE dealloc runs) and set `1`.
+            assert_eq!(self.0.swap(1, Ordering::SeqCst), 0);
+        }
+    }
+    struct OrderDealloc {
+        layout: Layout,
+        events: Arc<core::sync::atomic::AtomicUsize>,
+    }
+    unsafe impl crate::Dealloc for OrderDealloc {
+        unsafe fn dealloc(self, ptr: *mut u8, _len: usize) {
+            // Must observe `1` (meta already dropped) and set `2`.
+            assert_eq!(self.events.swap(2, Ordering::SeqCst), 1);
+            unsafe { alloc::alloc::dealloc(ptr, self.layout) };
+        }
+    }
+
+    let ev = Arc::clone(&events);
+    let provider = move |spec: RingSpec| -> Result<RingRegion<OrderDealloc, OrderMeta>, ()> {
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        let nn = NonNull::new(ptr).ok_or(())?;
+        Ok(RingRegion {
+            ptr: nn,
+            len: spec.total_size,
+            dealloc: OrderDealloc {
+                layout,
+                events: Arc::clone(&ev),
+            },
+            meta: OrderMeta(Arc::clone(&ev)),
+        })
+    };
+
+    let arena = unsafe {
+        ElasticFixedArena::with_slot_capacity(nz(1), nz(64), nz(1))
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+            .build()
+            .unwrap()
+    };
+    drop(arena);
+    assert_eq!(events.load(Ordering::SeqCst), 2);
+}
