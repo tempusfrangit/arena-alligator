@@ -185,6 +185,13 @@ const LIVE: u8 = 0;
 const WOKEN: u8 = 1;
 const REVOKED: u8 = 2;
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Claim {
+    Wake = WOKEN,
+    Revoke = REVOKED,
+}
+
 // The sender type is generic only so that the loom model can use a payload that
 // it can observe. Production code always uses the default.
 struct WaiterEntry<T = oneshot::Sender<usize>> {
@@ -206,10 +213,14 @@ impl<T> WaiterEntry<T> {
     /// Move the entry from LIVE to `to` (WOKEN or REVOKED) and take its
     /// sender. Only the caller that wins the transition gets `Some`. Each
     /// other caller gets `None` and does not touch the sender.
-    fn claim(&self, to: u8) -> Option<T> {
-        debug_assert!(to == WOKEN || to == REVOKED);
+    fn claim(&self, to: Claim) -> Option<T> {
         self.state
-            .compare_exchange(LIVE, to, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed)
+            .compare_exchange(
+                LIVE,
+                to as u8,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            )
             .ok()?;
         // SAFETY: no code moves `state` back to LIVE, so the CAS above succeeds
         // for at most one caller in the lifetime of the entry. Only that caller
@@ -432,7 +443,7 @@ impl NotifyWaitersInner {
                     continue;
                 }
 
-                if let Some(tx) = entry.claim(WOKEN) {
+                if let Some(tx) = entry.claim(Claim::Wake) {
                     self.buddy_orders[order]
                         .count
                         .fetch_sub(1, Ordering::Release);
@@ -620,7 +631,7 @@ impl BuddyRegistration {
         // queue and the head timestamp does not change. A subsequent prepare
         // or wake on this order removes the entry. Each of them has the lock
         // for its own work.
-        if let Some(tx) = entry.claim(REVOKED) {
+        if let Some(tx) = entry.claim(Claim::Revoke) {
             self.waiters.buddy_orders[self.order]
                 .count
                 .fetch_sub(1, Ordering::Release);
@@ -3449,7 +3460,7 @@ mod loom_tests {
 
     use loom::thread;
 
-    use super::{LIVE, REVOKED, WOKEN, WaiterEntry};
+    use super::{Claim, LIVE, REVOKED, WOKEN, WaiterEntry};
     use crate::sync::Arc;
     use crate::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3475,7 +3486,7 @@ mod loom_tests {
     /// the reference of the caller first, so the thread that releases its
     /// reference last drops the entry. Returns the transition that each thread
     /// won, if any, and the drop count of the payload.
-    fn race(claims: &[Option<u8>]) -> (Vec<Option<u8>>, usize) {
+    fn race(claims: &[Option<Claim>]) -> (Vec<Option<Claim>>, usize) {
         let (entry, drops) = entry();
         let handles: Vec<_> = claims
             .iter()
@@ -3501,11 +3512,11 @@ mod loom_tests {
             let (entry, drops) = entry();
             let wake = {
                 let entry = Arc::clone(&entry);
-                thread::spawn(move || entry.claim(WOKEN).map(drop).is_some())
+                thread::spawn(move || entry.claim(Claim::Wake).map(drop).is_some())
             };
             let cancel = {
                 let entry = Arc::clone(&entry);
-                thread::spawn(move || entry.claim(REVOKED).map(drop).is_some())
+                thread::spawn(move || entry.claim(Claim::Revoke).map(drop).is_some())
             };
             let woke = wake.join().unwrap();
             let revoked = cancel.join().unwrap();
@@ -3514,8 +3525,8 @@ mod loom_tests {
             let expected = if woke { WOKEN } else { REVOKED };
             assert_eq!(entry.state.load(Ordering::Relaxed), expected);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
-            assert!(entry.claim(WOKEN).is_none());
-            assert!(entry.claim(REVOKED).is_none());
+            assert!(entry.claim(Claim::Wake).is_none());
+            assert!(entry.claim(Claim::Revoke).is_none());
             drop(entry);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
         });
@@ -3526,7 +3537,7 @@ mod loom_tests {
     #[test]
     fn loom_waiter_entry_wake_cancel_and_drop() {
         loom::model(|| {
-            let (winners, drops) = race(&[Some(WOKEN), Some(REVOKED), None]);
+            let (winners, drops) = race(&[Some(Claim::Wake), Some(Claim::Revoke), None]);
             let won: Vec<_> = winners.into_iter().flatten().collect();
             assert_eq!(won.len(), 1, "sender handed out {} times", won.len());
             assert_eq!(drops, 1);
@@ -3550,7 +3561,7 @@ mod loom_tests {
     #[test]
     fn loom_waiter_entry_duplicate_wake_claims_hand_out_once() {
         loom::model(|| {
-            let (winners, drops) = race(&[Some(WOKEN), Some(WOKEN)]);
+            let (winners, drops) = race(&[Some(Claim::Wake), Some(Claim::Wake)]);
             assert_eq!(winners.iter().flatten().count(), 1);
             assert_eq!(drops, 1);
         });
