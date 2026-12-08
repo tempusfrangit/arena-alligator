@@ -301,6 +301,50 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "arena buffer overflow")]
+    fn advance_mut_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"ab");
+        // SAFETY: overflow assertion fires before length is updated or read.
+        unsafe { buf.advance_mut(3) };
+    }
+
+    #[test]
+    #[should_panic(expected = "arena buffer overflow")]
+    fn advance_mut_wraparound_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"a");
+        // SAFETY: overflow assertion fires before length is updated or read.
+        unsafe { buf.advance_mut(usize::MAX) };
+    }
+
+    #[test]
+    #[should_panic(expected = "advance out of bounds")]
+    fn spilled_advance_mut_overflow_panics() {
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build()
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"ab");
+        assert!(buf.is_spilled());
+        // SAFETY: BytesMut::advance_mut asserts bounds before updating length.
+        unsafe { buf.advance_mut(usize::MAX) };
+    }
+
+    #[test]
     fn put_slice_fills_exactly() {
         let arena = FixedArena::with_slot_capacity(
             NonZeroUsize::new(1).unwrap(),
