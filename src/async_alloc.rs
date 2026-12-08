@@ -991,6 +991,36 @@ mod tests {
         assert_eq!(slot.count.load(Ordering::Acquire), 0);
     }
 
+    #[cfg(not(loom))]
+    #[test]
+    fn spill_releases_once_when_a_custom_waiter_unwinds() {
+        struct PanickingWaiter(NotifyWaiters);
+
+        impl Waiter for PanickingWaiter {
+            type Registration = NotifyRegistration;
+
+            fn register(&self) -> Self::Registration {
+                Waiter::register(&self.0)
+            }
+
+            fn wake(&self) {
+                panic!("custom wake failed");
+            }
+        }
+
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build_async_with(PanickingWaiter(NotifyWaiters::new(1)))
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"a");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.put_slice(b"b")));
+        assert!(result.is_err());
+        assert!(buf.is_spilled());
+        assert_eq!(buf.freeze().as_ref(), b"a");
+        assert_eq!(arena.metrics().frees, 1);
+    }
+
     // -- CountingWaiters: implements Waiter (fixed) and BuddyWaiter (buddy) --
 
     #[derive(Clone)]

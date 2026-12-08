@@ -170,10 +170,10 @@ impl Buffer {
         buffer.extend_from_slice(src);
 
         self.allocation.record_spill();
-        self.allocation.release();
-        self.released = true;
-
+        // A custom waiter may unwind after release has returned the slot to the arena.
         self.spilled = Some(buffer);
+        self.released = true;
+        self.allocation.release();
     }
 }
 
