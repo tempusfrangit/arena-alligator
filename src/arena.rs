@@ -353,11 +353,9 @@ impl FixedArena {
         slot_count: NonZeroUsize,
         arena_capacity: NonZeroUsize,
     ) -> FixedArenaBuilder {
-        let per_slot = arena_capacity.get().div_ceil(slot_count.get());
         FixedArenaBuilder {
             slot_count,
-            // per_slot >= 1 because arena_capacity >= 1 and slot_count >= 1
-            slot_capacity: NonZeroUsize::new(per_slot).unwrap(),
+            slot_capacity: arena_capacity.div_ceil(slot_count),
             config: BuildConfig::new(),
             _mode: core::marker::PhantomData,
         }
