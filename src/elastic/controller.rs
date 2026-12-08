@@ -19,6 +19,8 @@ use crate::elastic::policy::{ElasticPolicy, PlacementPolicy};
 use crate::elastic::slot::{ReopenOutcome, RingSlot, RingState, TransitionGuard};
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const BITS_PER_WORD: usize = usize::BITS as usize;
 use crate::sync::ring_ref::RingArc;
 
 /// Per-slot live-units counter shared between a ring and its controller slot.
@@ -121,6 +123,10 @@ struct ControllerCounters {
     drops: AtomicUsize,
     backoff_remaining: CacheAligned<AtomicUsize>,
     expand_backoff_ops: usize,
+    /// Packed bitset of rings currently in `Quiescing` (`1` bit per slot).
+    /// Allows `total_live()` to visit only actually-draining rings after a
+    /// high-ring burst instead of scanning every slot up to `high_water_slot`.
+    quiescing_bits: Box<[AtomicUsize]>,
     /// `true` once the previous generation at `slot_idx` has completed
     /// `R::drop` (`Dealloc::dealloc`), gating slot index reuse so live backing
     /// regions never exceed `max_rings`.
@@ -144,6 +150,11 @@ impl ControllerCounters {
         for _ in 0..max_rings {
             slot_teardown_done.push(AtomicBool::new(true));
         }
+        let quiescing_word_count = max_rings.div_ceil(BITS_PER_WORD);
+        let mut quiescing_bits = Vec::with_capacity(quiescing_word_count);
+        for _ in 0..quiescing_word_count {
+            quiescing_bits.push(AtomicUsize::new(0));
+        }
         Self {
             quiescing_rings: AtomicUsize::new(0),
             draining_capacity: AtomicUsize::new(0),
@@ -154,6 +165,7 @@ impl ControllerCounters {
             drops: AtomicUsize::new(0),
             backoff_remaining: CacheAligned(AtomicUsize::new(0)),
             expand_backoff_ops,
+            quiescing_bits: quiescing_bits.into_boxed_slice(),
             slot_teardown_done: slot_teardown_done.into_boxed_slice(),
             teardown_contention: AtomicBool::new(false),
             #[cfg(feature = "async-alloc")]
@@ -161,8 +173,21 @@ impl ControllerCounters {
         }
     }
 
-    fn on_quiesced_ring_dropped(&self, capacity: usize) {
-        self.quiescing_rings.fetch_sub(1, Ordering::Relaxed);
+    #[inline]
+    fn set_quiescing_bit(&self, slot_idx: usize) {
+        self.quiescing_bits[slot_idx / BITS_PER_WORD]
+            .fetch_or(1usize << (slot_idx % BITS_PER_WORD), Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_quiescing_bit(&self, slot_idx: usize) {
+        self.quiescing_bits[slot_idx / BITS_PER_WORD]
+            .fetch_and(!(1usize << (slot_idx % BITS_PER_WORD)), Ordering::Release);
+    }
+
+    fn on_quiesced_ring_dropped(&self, slot_idx: usize, capacity: usize) {
+        self.clear_quiescing_bit(slot_idx);
+        self.quiescing_rings.fetch_sub(1, Ordering::Release);
         self.draining_capacity
             .fetch_sub(capacity, Ordering::Relaxed);
         self.live_capacity.fetch_sub(capacity, Ordering::Relaxed);
@@ -189,7 +214,8 @@ struct RingDropHook {
 impl Drop for RingDropHook {
     fn drop(&mut self) {
         if self.quiesced.load(Ordering::Acquire) {
-            self.counters.on_quiesced_ring_dropped(self.capacity);
+            self.counters
+                .on_quiesced_ring_dropped(self.slot_idx, self.capacity);
         }
         // Publish teardown completion strictly AFTER `R::drop` (`Dealloc`) has
         // finished (even if `R::drop` panicked) so `reopen_or_begin_provisioning`
@@ -515,24 +541,50 @@ impl<R: ElasticRing> RingController<R> {
     }
 
     /// Sum of live units across all rings that can hold live allocations
-    /// (`Allocating` and `Quiescing`), bounded so unopened rings up to
-    /// `max_rings` are never scanned on the hot path.
+    /// (`Allocating` and `Quiescing`), bounded so unopened or already-dropped
+    /// rings are not scanned on the hot path.
     #[inline]
     pub(crate) fn total_live(&self) -> usize {
         // Load `alloc_top` (Acquire) BEFORE `quiescing_rings` (Acquire):
-        // `try_quiesce_top_once` increments `quiescing_rings` (Release) BEFORE
-        // decrementing `alloc_top` (Release), so any reader observing the
-        // decremented `alloc_top` is guaranteed to observe `quiescing_rings > 0`
-        // unless the quiesced ring has already finished dropping (live == 0).
+        // `try_quiesce_top_once` sets `quiescing_bits[k]` (Release) and
+        // increments `quiescing_rings` (Release) BEFORE decrementing
+        // `alloc_top` (Release), so any reader observing the decremented
+        // `alloc_top` is guaranteed to observe `quiescing_rings > 0` and bit
+        // `k` set unless the quiesced ring has already finished dropping
+        // (`live == 0`).
         let top = self.alloc_top.0.load(Ordering::Acquire);
-        let upper = if self.counters.quiescing_rings.load(Ordering::Acquire) == 0 {
-            top
-        } else {
-            self.high_water_slot.0.load(Ordering::Acquire).max(top)
-        };
         let mut sum = 0usize;
-        for slot in &self.slot_live[..=upper] {
+        for slot in &self.slot_live[..=top] {
             sum = sum.saturating_add(slot.load());
+        }
+        if self.counters.quiescing_rings.load(Ordering::Acquire) > 0 {
+            let start_idx = top + 1;
+            let start_word = start_idx / BITS_PER_WORD;
+            let max_word = self.high_water_slot.0.load(Ordering::Acquire) / BITS_PER_WORD;
+            if start_word <= max_word && max_word < self.counters.quiescing_bits.len() {
+                for (w_offset, word_atomic) in self.counters.quiescing_bits[start_word..=max_word]
+                    .iter()
+                    .enumerate()
+                {
+                    let word_idx = start_word + w_offset;
+                    let mut word = word_atomic.load(Ordering::Acquire);
+                    if w_offset == 0 {
+                        // Mask out bits <= top so active rings are never double-counted.
+                        let shift = start_idx % BITS_PER_WORD;
+                        if shift > 0 {
+                            word &= !((1usize << shift) - 1);
+                        }
+                    }
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        let idx = word_idx * BITS_PER_WORD + bit;
+                        if idx < self.slot_live.len() {
+                            sum = sum.saturating_add(self.slot_live[idx].load());
+                        }
+                        word &= word - 1;
+                    }
+                }
+            }
         }
         sum
     }
@@ -674,9 +726,10 @@ impl<R: ElasticRing> RingController<R> {
                             // counters; `live_capacity` is invariant across
                             // reopen because the backing stayed allocated.
                             self.alloc_top.0.store(target, Ordering::Release);
+                            self.counters.clear_quiescing_bit(target);
                             self.counters
                                 .quiescing_rings
-                                .fetch_sub(1, Ordering::Relaxed);
+                                .fetch_sub(1, Ordering::Release);
                             self.counters
                                 .draining_capacity
                                 .fetch_sub(arc.capacity(), Ordering::Relaxed);
@@ -851,6 +904,7 @@ impl<R: ElasticRing> RingController<R> {
         // Publish draining counters before decrementing `alloc_top` so
         // concurrent `metrics()` snapshots never under-report reserved memory.
         let cap = self.capacities[k];
+        self.counters.set_quiescing_bit(k);
         self.counters
             .quiescing_rings
             .fetch_add(1, Ordering::Release);
