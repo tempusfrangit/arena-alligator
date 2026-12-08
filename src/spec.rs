@@ -79,15 +79,15 @@ impl BuddyHint {
     pub(crate) fn resolve(&self, block_len: usize) -> Result<(usize, usize), BuildError> {
         match *self {
             BuddyHint::MinAlloc(min) => {
-                let min_block = min.get().next_power_of_two();
-                let min_block = if min_block > block_len {
-                    let down = prev_power_of_two(min.get());
-                    if down == 0 || down > block_len {
-                        return Err(BuildError::ZeroUsableSlots);
+                let min_block = match min.get().checked_next_power_of_two() {
+                    Some(up) if up <= block_len => up,
+                    _ => {
+                        let down = prev_power_of_two(min.get());
+                        if down == 0 || down > block_len {
+                            return Err(BuildError::ZeroUsableSlots);
+                        }
+                        down
                     }
-                    down
-                } else {
-                    min_block
                 };
 
                 let mut max_order = 0;
@@ -192,6 +192,15 @@ mod tests {
         let (min_block, max_order) = hint.resolve(4096).unwrap();
         assert_eq!(min_block, 4096);
         assert_eq!(max_order, 0); // only one block
+    }
+
+    #[test]
+    fn buddy_hint_next_pow2_overflow_returns_err() {
+        for raw in [(usize::MAX >> 1) + 2, usize::MAX] {
+            let hint = BuddyHint::min_alloc(NonZeroUsize::new(raw).unwrap());
+            assert_eq!(hint.resolve(4096), Err(BuildError::ZeroUsableSlots));
+            assert_eq!(hint.resolve(0), Err(BuildError::ZeroUsableSlots));
+        }
     }
 
     #[test]
