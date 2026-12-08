@@ -282,7 +282,7 @@ pub struct NotifyWaiters {
 struct NotifyWaitersInner {
     // Fixed arena path (always has exactly one slot for order 0)
     fixed_slot: FixedOrderSlot,
-    // Buddy arena path (empty vec for fixed-only arenas)
+    // Order zero is available even for fixed-only arenas.
     buddy_orders: Box<[BuddyOrderSlot]>,
     // Packed streak state: upper 32 bits = last_winner order, lower 32 = streak count
     streak_state: AtomicU64,
@@ -294,11 +294,18 @@ impl NotifyWaiters {
     /// Create a waiter set with the given number of buddy orders.
     ///
     /// Fixed arenas use `num_orders = 1` (only the fixed slot is used).
-    /// Buddy arenas use `num_orders = max_order + 1`.
+    /// Buddy arenas use `num_orders = max_order + 1`. Zero selects one order.
+    /// If the requested table cannot be reserved, the table covers all orders
+    /// representable by a `usize` block size.
     pub fn new(num_orders: usize) -> Self {
-        assert!(num_orders > 0, "must have at least one order");
-        let buddy_orders: Vec<BuddyOrderSlot> =
-            (0..num_orders).map(|_| BuddyOrderSlot::new()).collect();
+        let mut buddy_orders = Vec::new();
+        let num_orders = num_orders.max(1);
+        let len = if buddy_orders.try_reserve_exact(num_orders).is_ok() {
+            num_orders
+        } else {
+            usize::BITS as usize
+        };
+        buddy_orders.resize_with(len, BuddyOrderSlot::new);
         Self {
             inner: Arc::new(NotifyWaitersInner {
                 fixed_slot: FixedOrderSlot {
@@ -927,6 +934,19 @@ mod tests {
     use crate::FixedArena;
 
     use super::*;
+
+    #[cfg(not(loom))]
+    #[test]
+    fn zero_and_unrepresentable_order_counts_deliver_wakes() {
+        for (requested, count) in [(0, 1), (usize::MAX, usize::BITS as usize)] {
+            let waiters = NotifyWaiters::new(requested);
+            assert_eq!(waiters.inner.buddy_orders.len(), count);
+            let mut reg = Box::pin(waiters.buddy_register(usize::MAX));
+            reg.as_mut().prepare();
+            waiters.inner.buddy_wake(count - 1);
+            assert_eq!(reg.rx.as_mut().unwrap().try_recv(), Ok(count - 1));
+        }
+    }
 
     // -- CountingWaiters: implements Waiter (fixed) and BuddyWaiter (buddy) --
 
