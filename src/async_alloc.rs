@@ -305,25 +305,19 @@ impl NotifyWaiters {
     /// Create a waiter set with the given number of buddy orders.
     ///
     /// Fixed arenas use `num_orders = 1` (only the fixed slot is used).
-    /// Buddy arenas use `num_orders = max_order + 1`. Zero selects one order.
-    /// If the requested table cannot be reserved, the table covers all orders
-    /// representable by a `usize` block size.
+    /// Buddy arenas use `num_orders = max_order + 1`. The table has at least
+    /// one order and at most [`usize::BITS`], one for each representable
+    /// power-of-two block size. Higher orders share the last queue.
     pub fn new(num_orders: usize) -> Self {
-        let mut buddy_orders = Vec::new();
-        let num_orders = num_orders.max(1);
-        let len = if buddy_orders.try_reserve_exact(num_orders).is_ok() {
-            num_orders
-        } else {
-            usize::BITS as usize
-        };
-        buddy_orders.resize_with(len, BuddyOrderSlot::new);
+        let num_orders = num_orders.clamp(1, usize::BITS as usize);
+        let buddy_orders = (0..num_orders).map(|_| BuddyOrderSlot::new()).collect();
         Self {
             inner: Arc::new(NotifyWaitersInner {
                 fixed_slot: FixedOrderSlot {
                     notify: Arc::new(Notify::new()),
                     count: AtomicUsize::new(0),
                 },
-                buddy_orders: buddy_orders.into_boxed_slice(),
+                buddy_orders,
                 streak_state: AtomicU64::new(0),
                 epoch: Instant::now(),
             }),
@@ -957,8 +951,17 @@ mod tests {
 
     #[cfg(not(loom))]
     #[test]
-    fn zero_and_unrepresentable_order_counts_deliver_wakes() {
-        for (requested, count) in [(0, 1), (usize::MAX, usize::BITS as usize)] {
+    fn waiter_order_counts_are_bounded_and_deliver_wakes() {
+        let max = usize::BITS as usize;
+        for (requested, count) in [
+            (0, 1),
+            (1, 1),
+            (3, 3),
+            (max, max),
+            (max + 1, max),
+            (1_000_000, max),
+            (usize::MAX, max),
+        ] {
             let waiters = NotifyWaiters::new(requested);
             assert_eq!(waiters.inner.buddy_orders.len(), count);
             let mut reg = Box::pin(waiters.buddy_register(usize::MAX));
