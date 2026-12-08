@@ -137,6 +137,7 @@ impl<W: Waiter> WakeOne for W {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WakeHandle {
     inner: Arc<dyn WakeOne>,
 }

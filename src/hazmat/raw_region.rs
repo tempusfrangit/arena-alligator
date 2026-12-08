@@ -252,6 +252,13 @@ impl RawRegion {
         self.capacity
     }
 
+    /// Borrow per-ring metadata attached by a custom elastic ring provider, if
+    /// this region is backed by an elastic ring with metadata of type `M`.
+    #[inline]
+    pub fn ring_meta<M: 'static>(&self) -> Option<&M> {
+        self.allocation.ring_meta()
+    }
+
     /// Raw pointer to the start of the allocated region.
     pub fn as_ptr(&self) -> *const u8 {
         // SAFETY: offset is within the arena allocation.

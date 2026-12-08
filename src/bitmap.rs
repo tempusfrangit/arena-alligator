@@ -43,19 +43,41 @@ pub(crate) struct AtomicBitmap {
 
 impl AtomicBitmap {
     /// Create a new bitmap with `slot_count` slots, all initially free.
+    #[cfg(test)]
     pub(crate) fn new(slot_count: usize) -> Self {
-        Self::with_allocation_state(slot_count, true)
+        Self::try_with_allocation_state(slot_count, true)
+            .expect("bitmap allocation failed during construction")
     }
 
     /// Create a new bitmap with `slot_count` slots, all initially allocated.
     pub(crate) fn new_empty(slot_count: usize) -> Self {
-        Self::with_allocation_state(slot_count, false)
+        Self::try_with_allocation_state(slot_count, false)
+            .expect("bitmap allocation failed during construction")
     }
 
-    fn with_allocation_state(slot_count: usize, initially_free: bool) -> Self {
+    /// Fallibly create a new bitmap with `slot_count` slots, all initially free.
+    pub(crate) fn try_new(slot_count: usize) -> Result<Self, crate::error::BuildError> {
+        Self::try_with_allocation_state(slot_count, true)
+    }
+
+    /// Fallibly create a new bitmap with `slot_count` slots, all initially allocated.
+    pub(crate) fn try_new_empty(slot_count: usize) -> Result<Self, crate::error::BuildError> {
+        Self::try_with_allocation_state(slot_count, false)
+    }
+
+    fn try_with_allocation_state(
+        slot_count: usize,
+        initially_free: bool,
+    ) -> Result<Self, crate::error::BuildError> {
         let actual_words = slot_count.div_ceil(BITS_PER_WORD);
-        let scan_words = actual_words.max(1).next_power_of_two();
-        let mut words = Vec::with_capacity(scan_words);
+        let scan_words = actual_words
+            .max(1)
+            .checked_next_power_of_two()
+            .ok_or(crate::error::BuildError::SizeOverflow)?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(scan_words)
+            .map_err(|_| crate::error::BuildError::OutOfMemory)?;
 
         for w in 0..scan_words {
             let start_bit = w * BITS_PER_WORD;
@@ -75,14 +97,15 @@ impl AtomicBitmap {
         }
 
         debug_assert!(scan_words.is_power_of_two());
+        debug_assert_eq!(words.len(), words.capacity());
 
-        Self {
+        Ok(Self {
             words: words.into_boxed_slice(),
             cursor: CacheAligned(AtomicUsize::new(0)),
             scan_words,
             word_mask: scan_words - 1,
             slot_count,
-        }
+        })
     }
 
     /// Try to allocate a single slot. Returns the slot index, or `None` if all slots are taken.
