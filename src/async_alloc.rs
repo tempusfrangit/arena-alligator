@@ -985,12 +985,19 @@ mod tests {
             });
             assert!(poison.join().is_err());
         });
+        let mut closed = Box::pin(waiters.buddy_register(0));
+        closed.as_mut().prepare();
         let mut second = Box::pin(waiters.buddy_register(0));
         second.as_mut().prepare();
-        for mut reg in [first, second] {
-            waiters.inner.buddy_wake(0);
-            assert_eq!(reg.rx.as_mut().unwrap().try_recv(), Ok(0));
-        }
+
+        waiters.inner.buddy_wake(0);
+        assert_eq!(first.rx.as_mut().unwrap().try_recv(), Ok(0));
+
+        // Drop the receiver while the entry is still LIVE so buddy_wake claims
+        // it, observes a failed send, and re-acquires the poisoned queue lock.
+        closed.rx = None;
+        waiters.inner.buddy_wake(0);
+        assert_eq!(second.rx.as_mut().unwrap().try_recv(), Ok(0));
         assert_eq!(slot.count.load(Ordering::Acquire), 0);
     }
 
