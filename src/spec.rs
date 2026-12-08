@@ -91,11 +91,15 @@ impl BuddyHint {
                 };
 
                 let mut max_order = 0;
-                while min_block << (max_order + 1) <= block_len {
+                let mut total_usable = min_block;
+                while let Some(next) = total_usable.checked_mul(2) {
+                    if next > block_len {
+                        break;
+                    }
+                    total_usable = next;
                     max_order += 1;
                 }
 
-                let total_usable = min_block << max_order;
                 if total_usable == 0 {
                     return Err(BuildError::ZeroUsableSlots);
                 }
@@ -192,6 +196,18 @@ mod tests {
         let (min_block, max_order) = hint.resolve(4096).unwrap();
         assert_eq!(min_block, 4096);
         assert_eq!(max_order, 0); // only one block
+    }
+
+    #[test]
+    fn buddy_hint_high_bit_block_len_does_not_overflow_shift() {
+        let top_pow2 = 1usize << (usize::BITS - 1);
+
+        let hint = BuddyHint::min_alloc(NonZeroUsize::MIN);
+        assert_eq!(hint.resolve(usize::MAX), Ok((1, usize::BITS as usize - 1)));
+
+        let hint = BuddyHint::min_alloc(NonZeroUsize::new(top_pow2).unwrap());
+        assert_eq!(hint.resolve(top_pow2), Ok((top_pow2, 0)));
+        assert_eq!(hint.resolve(usize::MAX), Ok((top_pow2, 0)));
     }
 
     #[test]
