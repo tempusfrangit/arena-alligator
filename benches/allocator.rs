@@ -557,9 +557,11 @@ fn elastic_max_rings_scaling(c: &mut Criterion) {
     }
 
     // Post-burst case: open all 4,096 rings, then quiesce back to 1 active ring
-    // while keeping 1 ring pinned draining (`quiescing_rings == 1`).
+    // while keeping 1 ring pinned draining (`quiescing_rings == 1`). With 4
+    // slots per ring, 1 pinned + 1 timed allocation stays at 50% (< 80% expand
+    // threshold), so ring 1 stays quiescing throughout the benchmark.
     {
-        let arena = ElasticFixedArena::with_slot_capacity(nz(2), nz(64), nz(4096))
+        let arena = ElasticFixedArena::with_slot_capacity(nz(4), nz(64), nz(4096))
             .policy(
                 ElasticPolicy::new()
                     .expand_threshold_bps(8_000)
@@ -571,16 +573,16 @@ fn elastic_max_rings_scaling(c: &mut Criterion) {
             .page_size(PageSize::Unknown)
             .build()
             .unwrap();
-        // Fill all 4,096 rings (8,192 slots total).
-        let mut held = Vec::with_capacity(8192);
-        for _ in 0..8192 {
+        // Fill all 4,096 rings (16,384 slots total).
+        let mut held = Vec::with_capacity(16_384);
+        for _ in 0..16_384 {
             held.push(arena.allocate().unwrap());
         }
         assert_eq!(arena.metrics().active_rings, 4096);
-        // Keep one allocation on ring 1 pinned (`held[2]` is on ring 1 under
+        // Keep one allocation on ring 1 pinned (`held[4]` is on ring 1 under
         // FirstFit) and drop everything else so rings 2..4096 drop while ring 1
         // stays `Quiescing` (`active_rings == 1`, `quiescing_rings == 1`).
-        let pinned = held.swap_remove(2);
+        let pinned = held.swap_remove(4);
         drop(held);
         let m = arena.metrics();
         assert_eq!(m.active_rings, 1);
@@ -592,6 +594,7 @@ fn elastic_max_rings_scaling(c: &mut Criterion) {
                 black_box(buf);
             });
         });
+        assert_eq!(arena.metrics().reopens, 0);
         drop(pinned);
     }
     group.finish();

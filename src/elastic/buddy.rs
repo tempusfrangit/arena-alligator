@@ -117,6 +117,8 @@ pub(crate) struct BuddyRing {
     live: RingLiveCounter,
     agg: Arc<ElasticBuddyAggMetrics>,
     controller: RingWeak<RingController<BuddyRing>>,
+    #[cfg(feature = "async-alloc")]
+    pub(crate) global_max_order: usize,
 }
 
 impl ElasticRing for BuddyRing {
@@ -316,6 +318,8 @@ impl ElasticBuddyConfig {
             live,
             agg,
             controller,
+            #[cfg(feature = "async-alloc")]
+            global_max_order: self.geometries[self.geometries.len() - 1].max_order(),
         })
     }
 }
@@ -916,6 +920,7 @@ impl<Mode> ElasticBuddyArenaBuilder<Mode> {
                         live,
                         agg: agg_base,
                         controller: weak.clone(),
+                        global_max_order: last_geo.max_order(),
                     }
                 })
             }

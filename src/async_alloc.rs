@@ -359,14 +359,24 @@ const MAX_STACK_BUDDY_ORDERS: usize = usize::BITS as usize;
 /// Stack-backed list of scored buddy orders returned by
 /// `NotifyWaitersInner::score_orders`.
 struct ScoredOrders {
-    orders: [usize; MAX_STACK_BUDDY_ORDERS],
+    orders: [core::mem::MaybeUninit<usize>; MAX_STACK_BUDDY_ORDERS],
     len: usize,
 }
 
 impl ScoredOrders {
     #[inline]
+    fn empty() -> Self {
+        Self {
+            orders: [core::mem::MaybeUninit::uninit(); MAX_STACK_BUDDY_ORDERS],
+            len: 0,
+        }
+    }
+
+    #[inline]
     fn as_slice(&self) -> &[usize] {
-        &self.orders[..self.len]
+        // SAFETY: `score_orders` initializes `orders[0..self.len]` before
+        // returning `ScoredOrders`.
+        unsafe { core::slice::from_raw_parts(self.orders.as_ptr().cast::<usize>(), self.len) }
     }
 
     #[cfg(test)]
@@ -403,7 +413,10 @@ impl NotifyWaitersInner {
         let last_winner = (streak >> 32) as usize;
         let streak_count = streak as u32;
 
-        let mut candidates = [(0usize, 0u64); MAX_STACK_BUDDY_ORDERS];
+        // Keep both stack buffers uninitialized so the common zero-waiter free
+        // path avoids zeroing 1.5 KiB on the stack.
+        let mut candidates =
+            [core::mem::MaybeUninit::<(usize, u64)>::uninit(); MAX_STACK_BUDDY_ORDERS];
         let mut len = 0usize;
 
         for order in 0..=max {
@@ -429,8 +442,12 @@ impl NotifyWaitersInner {
                 .saturating_sub((order as u64).saturating_mul(ORDER_BONUS_NS))
                 .saturating_sub((count as u64).saturating_mul(DEPTH_BONUS_NS));
 
-            candidates[len] = (order, effective_age);
+            candidates[len].write((order, effective_age));
             len += 1;
+        }
+
+        if len == 0 {
+            return ScoredOrders::empty();
         }
 
         // The order with the streak goes last and keeps its delivery. Without
@@ -438,14 +455,18 @@ impl NotifyWaitersInner {
         // the waiters of the other orders do not take the block.
         let last = (streak_count >= MAX_CONSECUTIVE).then_some(last_winner);
 
+        // SAFETY: `candidates[0..len]` were all written above.
+        let live = unsafe {
+            core::slice::from_raw_parts_mut(candidates.as_mut_ptr().cast::<(usize, u64)>(), len)
+        };
         // `sort_unstable_by_key` is in-place (zero heap allocation); including
         // `order` as the final tie-breaker preserves deterministic ascending
         // order on equal ages without needing allocating merge sort.
-        candidates[..len].sort_unstable_by_key(|&(order, age)| (last == Some(order), age, order));
+        live.sort_unstable_by_key(|&(order, age)| (last == Some(order), age, order));
 
-        let mut orders = [0usize; MAX_STACK_BUDDY_ORDERS];
-        for i in 0..len {
-            orders[i] = candidates[i].0;
+        let mut orders = [core::mem::MaybeUninit::uninit(); MAX_STACK_BUDDY_ORDERS];
+        for (dst, &(order, _)) in orders.iter_mut().zip(live.iter()) {
+            dst.write(order);
         }
         ScoredOrders { orders, len }
     }

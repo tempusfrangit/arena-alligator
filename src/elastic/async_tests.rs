@@ -1637,3 +1637,61 @@ fn unwind_waiter_panic_payload_drop_panic_does_not_abort() {
     );
     assert_eq!(arena.metrics().bytes_live, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scaled_buddy_higher_order_waiter_wakes_after_transient_provider_failure() {
+    let fail_ring1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_cb = Arc::clone(&fail_ring1);
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        if spec.ring_index == 1 && fail_cb.load(Ordering::SeqCst) {
+            return Err(BuildError::OutOfMemory);
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    // Ring 0 is 4096B (max order 0); ring 1 is 8192B (max order 1).
+    let geo = BuddyGeometry::exact(nz(4096), nz(4096)).unwrap();
+    let arena = unsafe {
+        ElasticBuddyArena::builder(geo, nz(2))
+            .expansion_coefficient(2.0)
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async()
+    .unwrap();
+
+    // Hold a block on ring 0 so a lower-order free happens after recovery.
+    let held0 = arena.allocate(nz(4096)).unwrap();
+
+    // Waiter requests 8192B (order 1 > ring 0's max order 0); ring 1 fails
+    // transiently so the waiter parks on order 1.
+    let wait_arena = arena.clone();
+    let waiter = tokio::spawn(async move { wait_arena.allocate_async(nz(8192)).await.unwrap() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arena.waiting().load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Provider recovers; freeing `held0` on ring 0 must wake the parked
+    // higher-order waiter so it retries expansion and succeeds.
+    fail_ring1.store(false, Ordering::SeqCst);
+    drop(held0);
+
+    let buf = timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("scaled higher-order buddy waiter stranded after provider recovery")
+        .unwrap();
+    assert_eq!(buf.capacity(), 8192);
+    drop(buf);
+    assert_eq!(arena.metrics().bytes_live, 0);
+}
