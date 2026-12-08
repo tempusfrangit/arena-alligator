@@ -110,6 +110,12 @@ impl TeardownWake {
 /// Held behind a separate `Arc` from `RingController` so `RingController ->
 /// ManagedRing -> ControllerCounters` is a strict DAG with no reference cycle.
 struct ControllerCounters {
+    /// Highest ring index currently in `Allocating`. `0..=alloc_top` are all
+    /// `Allocating`. Stored in `ControllerCounters` so `ManagedRing` holders
+    /// can check `has_quiesce_candidate()` / `can_expand()` with a single
+    /// Acquire load without upgrading `RingWeak<RingController>`.
+    alloc_top: CacheAligned<AtomicUsize>,
+    max_rings: usize,
     quiescing_rings: AtomicUsize,
     draining_capacity: AtomicUsize,
     /// Total backing capacity currently allocated across all `Allocating` and
@@ -156,6 +162,8 @@ impl ControllerCounters {
             quiescing_bits.push(AtomicUsize::new(0));
         }
         Self {
+            alloc_top: CacheAligned(AtomicUsize::new(0)),
+            max_rings,
             quiescing_rings: AtomicUsize::new(0),
             draining_capacity: AtomicUsize::new(0),
             live_capacity: AtomicUsize::new(base_capacity),
@@ -275,6 +283,23 @@ impl<R: ElasticRing> ManagedRing<R> {
     pub(crate) fn capacity(&self) -> usize {
         self.drop_hook.capacity
     }
+
+    /// Returns `true` when at least one expansion ring (`alloc_top >= 1`) is
+    /// currently `Allocating` and therefore eligible to quiesce.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn has_quiesce_candidate(&self) -> bool {
+        self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` when `alloc_top + 1 < max_rings` (additional rings can
+    /// still be opened or provisioned).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn can_expand(&self) -> bool {
+        self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) + 1
+            < self.drop_hook.counters.max_rings
+    }
 }
 
 /// Why an allocation caller is asking the controller to evaluate expansion.
@@ -359,10 +384,7 @@ pub(crate) struct RingController<R: ElasticRing> {
     capacities: Box<[usize]>,
     prefix_cap: Box<[usize]>,
     policy: ElasticPolicy,
-    /// Highest ring index currently in `Allocating`. `0..=alloc_top` are all
-    /// `Allocating`.
-    alloc_top: CacheAligned<AtomicUsize>,
-    /// Highest ring index ever provisioned. Bounds `total_live()` scans while
+    /// Highest ring index ever provisioned. Bounds `quiescing_bits` word scans
     /// `quiescing_rings > 0` so unopened rings up to `max_rings` are never
     /// touched.
     high_water_slot: CacheAligned<AtomicUsize>,
@@ -512,7 +534,6 @@ impl<R: ElasticRing> RingController<R> {
             capacities,
             prefix_cap: prefix_cap.into_boxed_slice(),
             policy,
-            alloc_top: CacheAligned(AtomicUsize::new(0)),
             high_water_slot: CacheAligned(AtomicUsize::new(0)),
             cursor: CacheAligned(AtomicUsize::new(0)),
             hold_remaining: CacheAligned(AtomicUsize::new(0)),
@@ -531,7 +552,7 @@ impl<R: ElasticRing> RingController<R> {
     /// Current highest allocating ring index (`0..max_rings`).
     #[inline]
     pub(crate) fn alloc_top(&self) -> usize {
-        self.alloc_top.0.load(Ordering::Acquire)
+        self.counters.alloc_top.0.load(Ordering::Acquire)
     }
 
     /// Current lifecycle state of `slot_idx`.
@@ -548,11 +569,14 @@ impl<R: ElasticRing> RingController<R> {
         // Load `alloc_top` (Acquire) BEFORE `quiescing_rings` (Acquire):
         // `try_quiesce_top_once` sets `quiescing_bits[k]` (Release) and
         // increments `quiescing_rings` (Release) BEFORE decrementing
-        // `alloc_top` (Release), so any reader observing the decremented
-        // `alloc_top` is guaranteed to observe `quiescing_rings > 0` and bit
-        // `k` set unless the quiesced ring has already finished dropping
-        // (`live == 0`).
-        let top = self.alloc_top.0.load(Ordering::Acquire);
+        // `alloc_top` (Release), so any reader racing with a quiesce observes
+        // the draining ring in either `0..=top` or `quiescing_bits`. A
+        // lock-free reader racing with a concurrent `Quiescing -> Allocating`
+        // reopen may momentarily miss the reopened ring (worst case: one
+        // skipped preemptive expansion or slightly stale metrics); under
+        // `TransitionGuard` (used by `try_quiesce_top_once`), reopens are
+        // serialized so `total_live()` is exact.
+        let top = self.counters.alloc_top.0.load(Ordering::Acquire);
         let mut sum = 0usize;
         for slot in &self.slot_live[..=top] {
             sum = sum.saturating_add(slot.load());
@@ -621,7 +645,7 @@ impl<R: ElasticRing> RingController<R> {
     ) -> Result<T, usize> {
         let mut reprobed = false;
         loop {
-            let top = self.alloc_top.0.load(Ordering::Acquire);
+            let top = self.counters.alloc_top.0.load(Ordering::Acquire);
             if top == 0 {
                 if let Some(entrant) = self.slots[0].enter()
                     && let Some(Some(val)) = entrant.with_ring(&mut f)
@@ -682,7 +706,7 @@ impl<R: ElasticRing> RingController<R> {
         on_abort: impl FnOnce(),
     ) -> ExpandOutcome<E> {
         // Lock-free fast pre-check before touching `transition_lock`.
-        let top = self.alloc_top.0.load(Ordering::Acquire);
+        let top = self.counters.alloc_top.0.load(Ordering::Acquire);
         match self.check_expand_needed(top, reason) {
             ExpandOutcome::Expanded(_) => {}
             other => return other,
@@ -691,7 +715,7 @@ impl<R: ElasticRing> RingController<R> {
         // Metadata-only critical section to claim `target = top + 1`.
         let target = {
             let guard = TransitionGuard::acquire(&self.transition_lock.0);
-            let top = self.alloc_top.0.load(Ordering::Acquire);
+            let top = self.counters.alloc_top.0.load(Ordering::Acquire);
             match self.check_expand_needed(top, reason) {
                 ExpandOutcome::Expanded(_) => {}
                 other => return other,
@@ -725,7 +749,7 @@ impl<R: ElasticRing> RingController<R> {
                             // Advance `alloc_top` before decrementing draining
                             // counters; `live_capacity` is invariant across
                             // reopen because the backing stayed allocated.
-                            self.alloc_top.0.store(target, Ordering::Release);
+                            self.counters.alloc_top.0.store(target, Ordering::Release);
                             self.counters.clear_quiescing_bit(target);
                             self.counters
                                 .quiescing_rings
@@ -790,7 +814,10 @@ impl<R: ElasticRing> RingController<R> {
             self.provisioning_contention.store(false, Ordering::Relaxed);
             // `quiesce()` refuses to quiesce `alloc_top` while `alloc_top + 1`
             // is `Provisioning`, so `target == alloc_top + 1` is invariant.
-            debug_assert_eq!(self.alloc_top.0.load(Ordering::Acquire) + 1, target);
+            debug_assert_eq!(
+                self.counters.alloc_top.0.load(Ordering::Acquire) + 1,
+                target
+            );
             self.slots[target].finish_provisioning(managed, &guard);
             self.counters
                 .live_capacity
@@ -800,7 +827,7 @@ impl<R: ElasticRing> RingController<R> {
                 .0
                 .store(self.policy.get_min_ring_hold_ops(), Ordering::Relaxed);
             self.high_water_slot.0.fetch_max(target, Ordering::Release);
-            self.alloc_top.0.store(target, Ordering::Release);
+            self.counters.alloc_top.0.store(target, Ordering::Release);
         }
 
         ExpandOutcome::Expanded(target)
@@ -840,7 +867,7 @@ impl<R: ElasticRing> RingController<R> {
     ///
     /// Returns the number of rings transitioned `Allocating -> Quiescing`.
     pub(crate) fn maybe_quiesce(&self) -> usize {
-        let top = self.alloc_top.0.load(Ordering::Acquire);
+        let top = self.counters.alloc_top.0.load(Ordering::Acquire);
         if top == 0 {
             return 0;
         }
@@ -879,7 +906,7 @@ impl<R: ElasticRing> RingController<R> {
     /// drop.
     fn try_quiesce_top_once(&self, max_slot: usize) -> Option<(usize, RingArc<ManagedRing<R>>)> {
         let guard = TransitionGuard::acquire(&self.transition_lock.0);
-        let k = self.alloc_top.0.load(Ordering::Acquire);
+        let k = self.counters.alloc_top.0.load(Ordering::Acquire);
         if k == 0 || k >= max_slot {
             return None;
         }
@@ -915,7 +942,7 @@ impl<R: ElasticRing> RingController<R> {
 
         // Remove `k` from the active prefix first so new probes stop targeting
         // it, then quiesce slot `k` (waiting for any active entrants to exit).
-        self.alloc_top.0.store(k - 1, Ordering::Release);
+        self.counters.alloc_top.0.store(k - 1, Ordering::Release);
         let arc = self.slots[k].quiesce(&guard)?;
         arc.drop_hook.quiesced.store(true, Ordering::Release);
         Some((k, arc))
@@ -930,7 +957,7 @@ impl<R: ElasticRing> RingController<R> {
         mut acc: T,
         mut f: impl FnMut(T, &RingArc<ManagedRing<R>>) -> T,
     ) -> T {
-        let top = self.alloc_top.0.load(Ordering::Acquire);
+        let top = self.counters.alloc_top.0.load(Ordering::Acquire);
         for idx in 0..=top {
             if let Some(entrant) = self.slots[idx].enter()
                 && let Some(next) = entrant.with_ring(|ring| f(acc, ring))
@@ -943,7 +970,7 @@ impl<R: ElasticRing> RingController<R> {
 
     /// Snapshot current ring-level metrics.
     pub(crate) fn metrics(&self) -> ElasticRingMetrics {
-        let top = self.alloc_top.0.load(Ordering::Acquire);
+        let top = self.counters.alloc_top.0.load(Ordering::Acquire);
         let active_rings = top + 1;
         let active_capacity = self.prefix_cap[top];
         let quiescing_rings = self.counters.quiescing_rings.load(Ordering::Relaxed);
