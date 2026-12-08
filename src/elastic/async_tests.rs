@@ -1695,3 +1695,61 @@ async fn scaled_buddy_higher_order_waiter_wakes_after_transient_provider_failure
     drop(buf);
     assert_eq!(arena.metrics().bytes_live, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scaled_buddy_recovers_after_transient_failure_with_default_backoff() {
+    let fail_ring1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_cb = Arc::clone(&fail_ring1);
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        if spec.ring_index == 1 && fail_cb.load(Ordering::SeqCst) {
+            return Err(BuildError::OutOfMemory);
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    // Default `ElasticPolicy::new()` has `expand_backoff_ops = 256`.
+    // Ring 0 is 1024B; ring 1 is 2048B.
+    let geo = BuddyGeometry::exact(nz(1024), nz(512)).unwrap();
+    let arena = unsafe {
+        ElasticBuddyArena::builder(geo, nz(2))
+            .expansion_coefficient(2.0)
+            .policy(ElasticPolicy::new().placement(PlacementPolicy::FirstFit))
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async()
+    .unwrap();
+
+    // Hold one small block on ring 0 while a 2048B waiter hits a transient
+    // provider failure and parks with `provision_backoff_remaining = 256`.
+    let held0 = arena.allocate(nz(512)).unwrap();
+    let wait_arena = arena.clone();
+    let waiter = tokio::spawn(async move { wait_arena.allocate_async(nz(2048)).await.unwrap() });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arena.waiting().load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Provider recovers; dropping `held0` brings `bytes_live == 0` and wakes
+    // the parked 2048B waiter, which must bypass FullAt backoff on an empty
+    // arena and succeed immediately (not wait for 256 attempts).
+    fail_ring1.store(false, Ordering::SeqCst);
+    drop(held0);
+
+    let buf = timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("parked higher-order waiter stranded by default provision backoff")
+        .unwrap();
+    assert_eq!(buf.capacity(), 2048);
+    drop(buf);
+    assert_eq!(arena.metrics().bytes_live, 0);
+}

@@ -117,6 +117,7 @@ struct ControllerCounters {
     /// can check `has_quiesce_candidate()` / `can_expand()` with a single
     /// Acquire load without upgrading `RingWeak<RingController>`.
     alloc_top: CacheAligned<AtomicUsize>,
+    #[cfg(feature = "async-alloc")]
     max_rings: usize,
     quiescing_rings: AtomicUsize,
     draining_capacity: AtomicUsize,
@@ -167,6 +168,7 @@ impl ControllerCounters {
         }
         Self {
             alloc_top: CacheAligned(AtomicUsize::new(0)),
+            #[cfg(feature = "async-alloc")]
             max_rings,
             quiescing_rings: AtomicUsize::new(0),
             draining_capacity: AtomicUsize::new(0),
@@ -311,7 +313,7 @@ impl<R: ElasticRing> ManagedRing<R> {
 
     /// Returns `true` when `alloc_top + 1 < max_rings` (additional rings can
     /// still be opened or provisioned).
-    #[allow(dead_code)]
+    #[cfg(feature = "async-alloc")]
     #[inline]
     pub(crate) fn can_expand(&self) -> bool {
         self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) + 1
