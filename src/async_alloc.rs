@@ -136,6 +136,18 @@ impl<W: Waiter> WakeOne for W {
     }
 }
 
+/// Invoke a wake callback during cleanup, containing any secondary panic when
+/// the current thread is already unwinding so a panicking custom waiter cannot
+/// abort the process.
+#[inline]
+pub(crate) fn wake_containing_secondary_panic(f: impl FnOnce()) {
+    if std::thread::panicking() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    } else {
+        f();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct WakeHandle {
     inner: Arc<dyn WakeOne>,

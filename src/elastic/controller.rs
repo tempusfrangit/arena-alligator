@@ -88,7 +88,7 @@ impl TeardownWake {
                 waiting,
             } => {
                 if waiting.load(Ordering::SeqCst) > 0 {
-                    wake_handle.wake();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
             }
             TeardownWake::Buddy {
@@ -97,7 +97,9 @@ impl TeardownWake {
                 global_max_order,
             } => {
                 if waiting.load(Ordering::SeqCst) > 0 {
-                    wake_handle.wake(*global_max_order);
+                    crate::async_alloc::wake_containing_secondary_panic(|| {
+                        wake_handle.wake(*global_max_order);
+                    });
                 }
             }
         }
@@ -455,6 +457,9 @@ impl<R: ElasticRing, F: FnOnce()> Drop for ProvisionGuard<'_, R, F> {
                     .swap(false, Ordering::Relaxed)
             };
             if had_contention && let Some(on_abort) = self.on_abort.take() {
+                #[cfg(feature = "async-alloc")]
+                crate::async_alloc::wake_containing_secondary_panic(on_abort);
+                #[cfg(not(feature = "async-alloc"))]
                 on_abort();
             }
         }

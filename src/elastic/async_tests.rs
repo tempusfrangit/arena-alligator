@@ -1191,3 +1191,407 @@ async fn provider_panic_rollback_wakes_parked_async_waiter_after_publishing_slot
     drop(buf);
     assert_eq!(arena.metrics().bytes_live, 0);
 }
+
+struct AlwaysPanicFixedWaiter {
+    inner: NotifyWaiters,
+    wakes: Arc<AtomicUsize>,
+}
+
+impl AlwaysPanicFixedWaiter {
+    fn new() -> Self {
+        Self {
+            inner: NotifyWaiters::new(1),
+            wakes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Waiter for AlwaysPanicFixedWaiter {
+    type Registration = <NotifyWaiters as Waiter>::Registration;
+
+    fn register(&self) -> Self::Registration {
+        Waiter::register(&self.inner)
+    }
+
+    fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        panic!("custom fixed waiter panic");
+    }
+}
+
+#[test]
+fn unwind_buffer_release_contains_secondary_waiter_panic_fixed() {
+    let waiter = AlwaysPanicFixedWaiter::new();
+    let wakes = Arc::clone(&waiter.wakes);
+    let arena = ElasticFixedArena::with_slot_capacity(nz(1), nz(64), nz(2))
+        .policy(fast_policy())
+        .page_size(PageSize::Unknown)
+        .build_async_with(waiter)
+        .unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _b0 = arena.allocate().unwrap();
+        let _b1 = arena.allocate().unwrap();
+        panic!("primary fixed unwind");
+    }));
+    let payload = res.expect_err("primary panic must propagate without double-panic abort");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"primary fixed unwind")
+    );
+    assert!(wakes.load(Ordering::SeqCst) >= 2);
+    assert_eq!(arena.metrics().bytes_live, 0);
+
+    // Capacity was published before wake containment, so reuse works.
+    let reused = arena.allocate().unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reused)));
+    assert_eq!(arena.metrics().bytes_live, 0);
+}
+
+#[test]
+fn unwind_buffer_release_contains_secondary_waiter_panic_buddy() {
+    let geo = BuddyGeometry::exact(nz(4096), nz(512)).unwrap();
+    let arena = ElasticBuddyArena::builder(geo, nz(2))
+        .policy(fast_policy())
+        .page_size(PageSize::Unknown)
+        .build_async_with(AlwaysPanicBuddyWaiter::new(geo.max_order() + 1))
+        .unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _b0 = arena.allocate(nz(4096)).unwrap();
+        let _b1 = arena.allocate(nz(4096)).unwrap();
+        panic!("primary buddy unwind");
+    }));
+    let payload = res.expect_err("primary panic must propagate without double-panic abort");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"primary buddy unwind")
+    );
+    assert_eq!(arena.metrics().bytes_live, 0);
+
+    let reused = arena.allocate(nz(4096)).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reused)));
+    assert_eq!(arena.metrics().bytes_live, 0);
+}
+
+#[test]
+fn unwind_provision_rollback_contains_secondary_waiter_panic_fixed() {
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let panic_ring1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let panic_cb = Arc::clone(&panic_ring1);
+
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        if spec.ring_index == 1 && panic_cb.swap(false, Ordering::SeqCst) {
+            entered_cb.wait();
+            release_cb.wait();
+            panic!("fixed provider panic");
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    let waiter = AlwaysPanicFixedWaiter::new();
+    let wakes = Arc::clone(&waiter.wakes);
+    let arena = unsafe {
+        ElasticFixedArena::with_slot_capacity(nz(1), nz(64), nz(2))
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async_with(waiter)
+    .unwrap();
+
+    // Claim slot 0 (which triggers preemptive expansion of ring 1) on another
+    // thread while keeping `waiting > 0` and triggering `provisioning_contention`.
+    let prov_arena = arena.clone();
+    let prov = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prov_arena.allocate()))
+    });
+    entered.wait();
+
+    // Mark an active async waiter and observe `AlreadyProvisioning` so
+    // `ProvisionGuard::drop` runs `on_abort` -> `AlwaysPanicFixedWaiter::wake`.
+    arena.waiting().fetch_add(1, Ordering::SeqCst);
+    assert!(arena.allocate().is_err());
+
+    release.wait();
+    let res = prov.join().unwrap();
+    arena.waiting().fetch_sub(1, Ordering::SeqCst);
+
+    let payload = res.expect_err("provider panic must propagate without double-panic abort");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"fixed provider panic")
+    );
+    assert!(wakes.load(Ordering::SeqCst) >= 1);
+    assert_eq!(arena.metrics().bytes_live, 0);
+
+    // Slot 1 returned to Empty and can now be provisioned cleanly.
+    let b0 = arena.allocate().unwrap();
+    let b1 = arena.allocate().unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1)));
+}
+
+#[test]
+fn unwind_provision_rollback_contains_secondary_waiter_panic_buddy() {
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let panic_ring1 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let panic_cb = Arc::clone(&panic_ring1);
+
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        if spec.ring_index == 1 && panic_cb.swap(false, Ordering::SeqCst) {
+            entered_cb.wait();
+            release_cb.wait();
+            panic!("buddy provider panic");
+        }
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc: HeapDealloc::new(layout),
+            meta: (),
+        })
+    };
+
+    let geo = BuddyGeometry::exact(nz(4096), nz(4096)).unwrap();
+    let arena = unsafe {
+        ElasticBuddyArena::builder(geo, nz(2))
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async_with(AlwaysPanicBuddyWaiter::new(geo.max_order() + 1))
+    .unwrap();
+
+    let prov_arena = arena.clone();
+    let prov = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prov_arena.allocate(nz(4096))
+        }))
+    });
+    entered.wait();
+
+    arena.waiting().fetch_add(1, Ordering::SeqCst);
+    assert!(arena.allocate(nz(4096)).is_err());
+
+    release.wait();
+    let res = prov.join().unwrap();
+    arena.waiting().fetch_sub(1, Ordering::SeqCst);
+
+    let payload = res.expect_err("provider panic must propagate without double-panic abort");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"buddy provider panic")
+    );
+    assert_eq!(arena.metrics().bytes_live, 0);
+
+    let b0 = arena.allocate(nz(4096)).unwrap();
+    let b1 = arena.allocate(nz(4096)).unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1)));
+}
+
+struct BarrierDealloc {
+    layout: Layout,
+    entered: Option<Arc<std::sync::Barrier>>,
+    release: Option<Arc<std::sync::Barrier>>,
+}
+
+unsafe impl crate::Dealloc for BarrierDealloc {
+    unsafe fn dealloc(self, ptr: *mut u8, _len: usize) {
+        if let Some(entered) = self.entered {
+            entered.wait();
+        }
+        if let Some(release) = self.release {
+            release.wait();
+        }
+        unsafe { alloc::alloc::dealloc(ptr, self.layout) };
+    }
+}
+
+#[test]
+fn unwind_ring_teardown_contains_secondary_waiter_panic_fixed() {
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let armed_cb = Arc::clone(&armed);
+
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        let dealloc = if spec.ring_index == 1 && armed_cb.swap(false, Ordering::SeqCst) {
+            BarrierDealloc {
+                layout,
+                entered: Some(Arc::clone(&entered_cb)),
+                release: Some(Arc::clone(&release_cb)),
+            }
+        } else {
+            BarrierDealloc {
+                layout,
+                entered: None,
+                release: None,
+            }
+        };
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc,
+            meta: (),
+        })
+    };
+
+    let waiter = AlwaysPanicFixedWaiter::new();
+    let arena = unsafe {
+        ElasticFixedArena::with_slot_capacity(nz(2), nz(64), nz(2))
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async_with(waiter)
+    .unwrap();
+
+    // Fill ring 0 (2/2 -> preemptively expands ring 1) and pin ring 1 with `b1`.
+    let b0_a = arena.allocate().unwrap();
+    let b0_b = arena.allocate().unwrap();
+    let b1 = arena.allocate().unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+
+    // Drop ring 0's allocations so utilization is 1/2 (50% < 75%), moving
+    // ring 1 to `Quiescing` while `b1` keeps it alive.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_a)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_b)));
+    assert_eq!(arena.metrics().quiescing_rings, 1);
+
+    // Dropping `b1` triggers `AlwaysPanicFixedWaiter::wake` in release, which
+    // begins unwinding and drops the last `RingArc<ManagedRing>` for ring 1.
+    // `RingDropHook::drop` then runs `TeardownWake::wake_if_waiting` while
+    // already unwinding; secondary waiter panic must be contained.
+    let dropper = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1)))
+    });
+    entered.wait();
+
+    // While ring 1 is inside `Dealloc`, fill ring 0 and trigger
+    // `ExpandOutcome::Draining` so `teardown_contention` is armed with `waiting > 0`.
+    let b0_1 = arena.allocate().unwrap();
+    let b0_2 = arena.allocate().unwrap();
+    arena.waiting().fetch_add(1, Ordering::SeqCst);
+    assert!(arena.allocate().is_err());
+
+    release.wait();
+    let res = dropper.join().unwrap();
+    arena.waiting().fetch_sub(1, Ordering::SeqCst);
+    assert!(
+        res.is_err(),
+        "unwind must complete without double-panic abort"
+    );
+
+    // Teardown published completion; slot 1 can now expand again.
+    let b1_again = arena.allocate().unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_1)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_2)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1_again)));
+}
+
+#[test]
+fn unwind_ring_teardown_contains_secondary_waiter_panic_buddy() {
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let armed_cb = Arc::clone(&armed);
+
+    let provider = move |spec: RingSpec| -> Result<_, BuildError> {
+        let layout = Layout::from_size_align(spec.total_size, spec.alignment).unwrap();
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).ok_or(BuildError::OutOfMemory)?;
+        let dealloc = if spec.ring_index == 1 && armed_cb.swap(false, Ordering::SeqCst) {
+            BarrierDealloc {
+                layout,
+                entered: Some(Arc::clone(&entered_cb)),
+                release: Some(Arc::clone(&release_cb)),
+            }
+        } else {
+            BarrierDealloc {
+                layout,
+                entered: None,
+                release: None,
+            }
+        };
+        Ok(RingRegion {
+            ptr,
+            len: spec.total_size,
+            dealloc,
+            meta: (),
+        })
+    };
+
+    let geo = BuddyGeometry::exact(nz(8192), nz(4096)).unwrap();
+    let arena = unsafe {
+        ElasticBuddyArena::builder(geo, nz(2))
+            .policy(fast_policy())
+            .page_size(PageSize::Unknown)
+            .with_provider(provider)
+    }
+    .build_async_with(AlwaysPanicBuddyWaiter::new(geo.max_order() + 1))
+    .unwrap();
+
+    // Fill ring 0 (8192/8192 -> expands ring 1) and pin ring 1 with `b1`.
+    let b0_a = arena.allocate(nz(4096)).unwrap();
+    let b0_b = arena.allocate(nz(4096)).unwrap();
+    let b1 = arena.allocate(nz(4096)).unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+
+    // Drop ring 0's blocks so utilization is 4096/8192 (50% < 75%), moving
+    // ring 1 to `Quiescing` while `b1` keeps it alive.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_a)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_b)));
+    assert_eq!(arena.metrics().quiescing_rings, 1);
+
+    let dropper = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1)))
+    });
+    entered.wait();
+
+    let b0_1 = arena.allocate(nz(4096)).unwrap();
+    let b0_2 = arena.allocate(nz(4096)).unwrap();
+    arena.waiting().fetch_add(1, Ordering::SeqCst);
+    assert!(arena.allocate(nz(4096)).is_err());
+
+    release.wait();
+    let res = dropper.join().unwrap();
+    arena.waiting().fetch_sub(1, Ordering::SeqCst);
+    assert!(
+        res.is_err(),
+        "unwind must complete without double-panic abort"
+    );
+
+    let b1_again = arena.allocate(nz(4096)).unwrap();
+    assert_eq!(arena.metrics().active_rings, 2);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_1)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_2)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1_again)));
+}

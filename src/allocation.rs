@@ -52,7 +52,7 @@ impl Allocation {
                 inner.bitmap.free(slot_idx);
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &inner.wake_handle {
-                    wake_handle.wake();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
             }
             Self::ElasticFixed { ref ring, slot_idx } => {
@@ -74,7 +74,7 @@ impl Allocation {
                 r.inner.bitmap.free(slot_idx);
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &r.inner.wake_handle {
-                    wake_handle.wake();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
                 if ring.has_quiesce_candidate() {
                     r.maybe_quiesce();
@@ -104,7 +104,9 @@ impl Allocation {
                 }
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &r.inner.wake_handle {
-                    wake_handle.wake(final_order);
+                    crate::async_alloc::wake_containing_secondary_panic(|| {
+                        wake_handle.wake(final_order);
+                    });
                 }
                 #[cfg(not(feature = "async-alloc"))]
                 let _ = final_order;

@@ -314,9 +314,9 @@ impl Drop for ClaimedSlotGuard {
         // unwinding cannot double-panic abort.
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &ring.inner.wake_handle {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::async_alloc::wake_containing_secondary_panic(|| {
                 wake_handle.wake();
-            }));
+            });
         }
         if managed.has_quiesce_candidate() {
             ring.maybe_quiesce();

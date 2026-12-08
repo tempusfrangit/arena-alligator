@@ -213,9 +213,9 @@ impl Drop for ClaimedBlockGuard {
         // double-panic abort.
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &ring.inner.wake_handle {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::async_alloc::wake_containing_secondary_panic(|| {
                 wake_handle.wake(final_order);
-            }));
+            });
         }
         #[cfg(not(feature = "async-alloc"))]
         let _ = final_order;
