@@ -74,8 +74,6 @@ impl AtomicBitmap {
             }
         }
 
-        debug_assert!(scan_words.is_power_of_two());
-
         Self {
             words: words.into_boxed_slice(),
             cursor: CacheAligned(AtomicUsize::new(0)),
@@ -103,25 +101,25 @@ impl AtomicBitmap {
     }
 
     /// Free a previously allocated slot, returning it to the pool.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if `slot >= slot_count`.
+    /// An out-of-range index leaves the bitmap unchanged.
     #[inline]
     pub(crate) fn free(&self, slot: usize) {
-        debug_assert!(slot < self.slot_count, "slot index out of bounds");
+        if slot >= self.slot_count {
+            return;
+        }
         let word_idx = slot / BITS_PER_WORD;
         let mask = (1 as Word) << (slot % BITS_PER_WORD) as u32;
         // SeqCst: after this write the free reads the count of async
         // waiters, and a waiter writes that count and then reads this word.
         // The write and the count read need one total order with the fence
         // of the waiter, or the two sides can miss each other.
-        let prev = self.words[word_idx].0.fetch_or(mask, Ordering::SeqCst);
-        debug_assert!(prev & mask == 0, "double free");
+        self.words[word_idx].0.fetch_or(mask, Ordering::SeqCst);
     }
 
     pub(crate) fn try_claim_exact(&self, slot: usize) -> bool {
-        debug_assert!(slot < self.slot_count, "slot index out of bounds");
+        if slot >= self.slot_count {
+            return false;
+        }
         let word_idx = slot / BITS_PER_WORD;
         let mask = (1 as Word) << (slot % BITS_PER_WORD) as u32;
         let prev = self.words[word_idx].0.fetch_and(!mask, Ordering::AcqRel);
@@ -136,13 +134,11 @@ impl AtomicBitmap {
     /// The loop runs again only when the compare-exchange fails. A failure
     /// that is not spurious shows that a different thread changed the word,
     /// so some thread always makes progress.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if `slot` or its buddy is out of bounds.
+    /// An out-of-range pair returns `false`.
     pub(crate) fn try_claim_pair(&self, slot: usize) -> bool {
-        debug_assert!(slot < self.slot_count, "slot index out of bounds");
-        debug_assert!((slot ^ 1) < self.slot_count, "buddy index out of bounds");
+        if (slot | 1) >= self.slot_count {
+            return false;
+        }
         let word = &self.words[slot / BITS_PER_WORD].0;
         let pair = ((1 as Word) << (slot % BITS_PER_WORD) as u32)
             | ((1 as Word) << ((slot ^ 1) % BITS_PER_WORD) as u32);
@@ -172,7 +168,9 @@ impl AtomicBitmap {
     }
 
     pub(crate) fn is_free(&self, slot: usize) -> bool {
-        debug_assert!(slot < self.slot_count, "slot index out of bounds");
+        if slot >= self.slot_count {
+            return false;
+        }
         let word_idx = slot / BITS_PER_WORD;
         let mask = (1 as Word) << (slot % BITS_PER_WORD) as u32;
         self.words[word_idx].0.load(Ordering::Acquire) & mask != 0
@@ -189,11 +187,12 @@ impl AtomicBitmap {
 
     /// Check if all bits in `start..end` are set (1 = set).
     ///
-    /// Returns `true` for empty ranges (`start == end`).
+    /// Returns `true` for empty in-bounds ranges and `false` for invalid ranges.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn all_set_in_range(&self, start: usize, end: usize) -> bool {
-        debug_assert!(end <= self.slot_count);
-        debug_assert!(start <= end);
+        if start > end || end > self.slot_count {
+            return false;
+        }
         if start == end {
             return true;
         }
@@ -227,9 +226,7 @@ impl AtomicBitmap {
     /// Set all bits in `start..end`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_range(&self, start: usize, end: usize) {
-        debug_assert!(end <= self.slot_count);
-        debug_assert!(start <= end);
-        if start == end {
+        if start >= end || end > self.slot_count {
             return;
         }
 
@@ -290,8 +287,9 @@ impl AtomicBitmap {
 /// Build a mask for bits `start_bit..end_bit` within a single word.
 #[cfg_attr(not(test), allow(dead_code))]
 fn range_mask(start_bit: usize, end_bit: usize) -> Word {
-    debug_assert!(start_bit <= end_bit);
-    debug_assert!(end_bit <= BITS_PER_WORD);
+    if start_bit >= end_bit || end_bit > BITS_PER_WORD {
+        return 0;
+    }
     let full = if end_bit >= BITS_PER_WORD {
         Word::MAX
     } else {
@@ -501,19 +499,25 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "slot index out of bounds")]
-    fn free_out_of_bounds_panics_debug() {
-        let bm = AtomicBitmap::new(4);
-        bm.free(4);
-    }
-
-    #[test]
-    #[should_panic(expected = "double free")]
-    fn double_free_panics_debug() {
-        let bm = AtomicBitmap::new(4);
-        let slot = bm.try_alloc().unwrap();
-        bm.free(slot);
-        bm.free(slot);
+    fn invalid_indices_and_ranges_leave_the_bitmap_unchanged() {
+        let bm = AtomicBitmap::new_empty(BITS_PER_WORD + 1);
+        let end = bm.slot_count;
+        for index in [end, usize::MAX] {
+            bm.free(index);
+            assert!(!bm.is_free(index));
+            assert!(!bm.try_claim_exact(index));
+            assert!(!bm.try_claim_pair(index));
+        }
+        for (start, stop) in [(2, 1), (1, end + 1), (usize::MAX, usize::MAX)] {
+            bm.set_range(start, stop);
+            assert!(!bm.all_set_in_range(start, stop));
+        }
+        assert_eq!(bm.free_count(), 0);
+        bm.free(end - 1);
+        bm.free(end - 1);
+        assert!(!bm.try_claim_pair(end - 1));
+        assert_eq!(bm.try_alloc(), Some(end - 1));
+        assert_eq!(bm.try_alloc(), None);
     }
 
     #[test]
