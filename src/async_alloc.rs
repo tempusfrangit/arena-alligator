@@ -142,7 +142,16 @@ impl<W: Waiter> WakeOne for W {
 #[inline]
 pub(crate) fn wake_containing_secondary_panic(f: impl FnOnce()) {
     if std::thread::panicking() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            // Drop the secondary panic payload inside a second `catch_unwind`
+            // and forget any tertiary payload so a panicking payload destructor
+            // cannot trigger a double-panic abort during active unwinding.
+            if let Err(nested) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+            {
+                core::mem::forget(nested);
+            }
+        }
     } else {
         f();
     }

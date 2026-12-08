@@ -1595,3 +1595,45 @@ fn unwind_ring_teardown_contains_secondary_waiter_panic_buddy() {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b0_2)));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b1_again)));
 }
+
+#[test]
+fn unwind_waiter_panic_payload_drop_panic_does_not_abort() {
+    struct PanicOnDropPayload;
+
+    impl Drop for PanicOnDropPayload {
+        fn drop(&mut self) {
+            std::panic::panic_any(PanicOnDropPayload);
+        }
+    }
+
+    struct PanicPayloadWaiter(NotifyWaiters);
+
+    impl Waiter for PanicPayloadWaiter {
+        type Registration = <NotifyWaiters as Waiter>::Registration;
+
+        fn register(&self) -> Self::Registration {
+            Waiter::register(&self.0)
+        }
+
+        fn wake(&self) {
+            std::panic::panic_any(PanicOnDropPayload);
+        }
+    }
+
+    let arena = ElasticFixedArena::with_slot_capacity(nz(1), nz(64), nz(2))
+        .policy(fast_policy())
+        .page_size(PageSize::Unknown)
+        .build_async_with(PanicPayloadWaiter(NotifyWaiters::new(1)))
+        .unwrap();
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _buf = arena.allocate().unwrap();
+        panic!("primary unwind with panicking waiter payload drop");
+    }));
+    let payload = res.expect_err("primary panic must survive panicking payload destructor");
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"primary unwind with panicking waiter payload drop")
+    );
+    assert_eq!(arena.metrics().bytes_live, 0);
+}

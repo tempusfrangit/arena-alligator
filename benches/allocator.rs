@@ -555,6 +555,45 @@ fn elastic_max_rings_scaling(c: &mut Criterion) {
         );
         assert_eq!(arena.metrics().active_rings, 1);
     }
+
+    // Post-burst case: open all 4,096 rings, then quiesce back to 1 active ring
+    // while keeping 1 ring pinned draining (`quiescing_rings == 1`).
+    {
+        let arena = ElasticFixedArena::with_slot_capacity(nz(2), nz(64), nz(4096))
+            .policy(
+                ElasticPolicy::new()
+                    .expand_threshold_bps(8_000)
+                    .quiesce_threshold_bps(7_500)
+                    .expand_backoff_ops(0)
+                    .min_ring_hold_ops(0)
+                    .placement(PlacementPolicy::FirstFit),
+            )
+            .page_size(PageSize::Unknown)
+            .build()
+            .unwrap();
+        // Fill all 4,096 rings (8,192 slots total).
+        let mut held = Vec::with_capacity(8192);
+        for _ in 0..8192 {
+            held.push(arena.allocate().unwrap());
+        }
+        assert_eq!(arena.metrics().active_rings, 4096);
+        // Keep one allocation on ring 1 pinned (`held[2]` is on ring 1 under
+        // FirstFit) and drop everything else so rings 2..4096 drop while ring 1
+        // stays `Quiescing` (`active_rings == 1`, `quiescing_rings == 1`).
+        let pinned = held.swap_remove(2);
+        drop(held);
+        let m = arena.metrics();
+        assert_eq!(m.active_rings, 1);
+        assert_eq!(m.quiescing_rings, 1);
+
+        group.bench_function("4096_post_burst_1_draining", |b| {
+            b.iter(|| {
+                let buf = arena.allocate().unwrap();
+                black_box(buf);
+            });
+        });
+        drop(pinned);
+    }
     group.finish();
 }
 
