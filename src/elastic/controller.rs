@@ -129,6 +129,7 @@ struct ControllerCounters {
     drops: AtomicUsize,
     provision_failures: AtomicUsize,
     backoff_remaining: CacheAligned<AtomicUsize>,
+    provision_backoff_remaining: CacheAligned<AtomicUsize>,
     expand_backoff_ops: usize,
     /// Packed bitset of rings currently in `Quiescing` (`1` bit per slot).
     /// Allows `total_live()` to visit only actually-draining rings after a
@@ -174,6 +175,7 @@ impl ControllerCounters {
             drops: AtomicUsize::new(0),
             provision_failures: AtomicUsize::new(0),
             backoff_remaining: CacheAligned(AtomicUsize::new(0)),
+            provision_backoff_remaining: CacheAligned(AtomicUsize::new(0)),
             expand_backoff_ops,
             quiescing_bits: quiescing_bits.into_boxed_slice(),
             slot_teardown_done: slot_teardown_done.into_boxed_slice(),
@@ -213,6 +215,9 @@ impl ControllerCounters {
         self.provision_failures.fetch_add(1, Ordering::Relaxed);
         if self.expand_backoff_ops > 0 {
             self.backoff_remaining
+                .0
+                .store(self.expand_backoff_ops, Ordering::Relaxed);
+            self.provision_backoff_remaining
                 .0
                 .store(self.expand_backoff_ops, Ordering::Relaxed);
         }
@@ -568,6 +573,14 @@ impl<R: ElasticRing> RingController<R> {
         self.counters.alloc_top.0.load(Ordering::Acquire)
     }
 
+    /// Total capacity of currently `Allocating` rings (`0..=alloc_top`) in policy
+    /// units.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn active_capacity(&self) -> usize {
+        self.prefix_cap[self.alloc_top()]
+    }
+
     /// Current lifecycle state of `slot_idx`.
     #[cfg(test)]
     pub(crate) fn slot_state(&self, slot_idx: usize) -> RingState {
@@ -724,6 +737,15 @@ impl<R: ElasticRing> RingController<R> {
             ExpandOutcome::Expanded(target) => target,
             other => return other,
         };
+        // Lock-free provider-failure backoff: if the previous provisioning
+        // attempt failed, suppress repeated provider calls on an `Empty` slot
+        // for `expand_backoff_ops` expansion attempts (both `Threshold` and
+        // `FullAt`) while still permitting O(1) reopen of a `Quiescing` ring.
+        if self.slots[fast_target].state() == RingState::Empty
+            && saturating_dec(&self.counters.provision_backoff_remaining.0) > 0
+        {
+            return ExpandOutcome::NotNeeded;
+        }
         // Preemptive (`Threshold`) expansions do not park an async waiter and
         // therefore do not need to arm `provisioning_contention` under
         // `TransitionGuard`. Skip the spinlock completely when `fast_target`
