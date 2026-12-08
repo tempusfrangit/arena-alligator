@@ -1,10 +1,9 @@
-use crate::allocation::{AllocationKind, ArenaRef};
+use crate::allocation::Allocation;
 
 /// Internal owner for frozen arena memory. Dropped when the last
 /// `Bytes` clone/slice is dropped, freeing the slot back to the arena.
 pub(crate) struct BufferHandle {
-    inner: ArenaRef,
-    allocation: AllocationKind,
+    allocation: Allocation,
     ptr: *mut u8,
     offset: usize,
     len: usize,
@@ -15,15 +14,8 @@ pub(crate) struct BufferHandle {
 unsafe impl Send for BufferHandle {}
 
 impl BufferHandle {
-    pub(crate) fn new(
-        inner: ArenaRef,
-        allocation: AllocationKind,
-        ptr: *mut u8,
-        offset: usize,
-        len: usize,
-    ) -> Self {
+    pub(crate) fn new(allocation: Allocation, ptr: *mut u8, offset: usize, len: usize) -> Self {
         Self {
-            inner,
             allocation,
             ptr,
             offset,
@@ -42,7 +34,7 @@ impl AsRef<[u8]> for BufferHandle {
 
 impl Drop for BufferHandle {
     fn drop(&mut self) {
-        self.inner.release(self.allocation);
+        self.allocation.release();
     }
 }
 

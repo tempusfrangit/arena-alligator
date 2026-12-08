@@ -185,6 +185,13 @@ const LIVE: u8 = 0;
 const WOKEN: u8 = 1;
 const REVOKED: u8 = 2;
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Claim {
+    Wake = WOKEN,
+    Revoke = REVOKED,
+}
+
 // The sender type is generic only so that the loom model can use a payload that
 // it can observe. Production code always uses the default.
 struct WaiterEntry<T = oneshot::Sender<usize>> {
@@ -206,10 +213,14 @@ impl<T> WaiterEntry<T> {
     /// Move the entry from LIVE to `to` (WOKEN or REVOKED) and take its
     /// sender. Only the caller that wins the transition gets `Some`. Each
     /// other caller gets `None` and does not touch the sender.
-    fn claim(&self, to: u8) -> Option<T> {
-        debug_assert!(to == WOKEN || to == REVOKED);
+    fn claim(&self, to: Claim) -> Option<T> {
         self.state
-            .compare_exchange(LIVE, to, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed)
+            .compare_exchange(
+                LIVE,
+                to as u8,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            )
             .ok()?;
         // SAFETY: no code moves `state` back to LIVE, so the CAS above succeeds
         // for at most one caller in the lifetime of the entry. Only that caller
@@ -282,7 +293,7 @@ pub struct NotifyWaiters {
 struct NotifyWaitersInner {
     // Fixed arena path (always has exactly one slot for order 0)
     fixed_slot: FixedOrderSlot,
-    // Buddy arena path (empty vec for fixed-only arenas)
+    // Order zero is available even for fixed-only arenas.
     buddy_orders: Box<[BuddyOrderSlot]>,
     // Packed streak state: upper 32 bits = last_winner order, lower 32 = streak count
     streak_state: AtomicU64,
@@ -294,18 +305,19 @@ impl NotifyWaiters {
     /// Create a waiter set with the given number of buddy orders.
     ///
     /// Fixed arenas use `num_orders = 1` (only the fixed slot is used).
-    /// Buddy arenas use `num_orders = max_order + 1`.
+    /// Buddy arenas use `num_orders = max_order + 1`. The table has at least
+    /// one order and at most [`usize::BITS`], one for each representable
+    /// power-of-two block size. Higher orders share the last queue.
     pub fn new(num_orders: usize) -> Self {
-        assert!(num_orders > 0, "must have at least one order");
-        let buddy_orders: Vec<BuddyOrderSlot> =
-            (0..num_orders).map(|_| BuddyOrderSlot::new()).collect();
+        let num_orders = num_orders.clamp(1, usize::BITS as usize);
+        let buddy_orders = (0..num_orders).map(|_| BuddyOrderSlot::new()).collect();
         Self {
             inner: Arc::new(NotifyWaitersInner {
                 fixed_slot: FixedOrderSlot {
                     notify: Arc::new(Notify::new()),
                     count: AtomicUsize::new(0),
                 },
-                buddy_orders: buddy_orders.into_boxed_slice(),
+                buddy_orders,
                 streak_state: AtomicU64::new(0),
                 epoch: Instant::now(),
             }),
@@ -412,7 +424,10 @@ impl NotifyWaitersInner {
         // take other blocks, and then the waiter of that order stays parked
         // while this block is free.
         for order in candidates {
-            let mut queue = self.buddy_orders[order].queue.lock().unwrap();
+            let mut queue = self.buddy_orders[order]
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A revoked entry or a failed send belongs to a cancelled
             // registration and is not a delivery. The loop pops each such
             // entry one time only, so the skips cost at most one pop per
@@ -422,7 +437,7 @@ impl NotifyWaitersInner {
                     continue;
                 }
 
-                if let Some(tx) = entry.claim(WOKEN) {
+                if let Some(tx) = entry.claim(Claim::Wake) {
                     self.buddy_orders[order]
                         .count
                         .fetch_sub(1, Ordering::Release);
@@ -435,7 +450,10 @@ impl NotifyWaitersInner {
                     }
                     // A receiver cancellation can occur after the CAS succeeds. Then the
                     // send fails, and the loop retries the same order.
-                    queue = self.buddy_orders[order].queue.lock().unwrap();
+                    queue = self.buddy_orders[order]
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
         }
@@ -607,7 +625,7 @@ impl BuddyRegistration {
         // queue and the head timestamp does not change. A subsequent prepare
         // or wake on this order removes the entry. Each of them has the lock
         // for its own work.
-        if let Some(tx) = entry.claim(REVOKED) {
+        if let Some(tx) = entry.claim(Claim::Revoke) {
             self.waiters.buddy_orders[self.order]
                 .count
                 .fetch_sub(1, Ordering::Release);
@@ -625,7 +643,10 @@ impl WaitRegistration for BuddyRegistration {
             && let Some(entry) = this.pending_entry.take()
         {
             let slot = &this.waiters.buddy_orders[this.order];
-            let mut queue = slot.queue.lock().unwrap();
+            let mut queue = slot
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Cancellation takes no lock, so it leaves revoked entries in the
             // queue. This path removes the revoked entries at the head, one
             // pop for each, and stores the head timestamp. A pop drops no
@@ -927,6 +948,88 @@ mod tests {
     use crate::FixedArena;
 
     use super::*;
+
+    #[cfg(not(loom))]
+    #[test]
+    fn waiter_order_counts_are_bounded_and_deliver_wakes() {
+        let max = usize::BITS as usize;
+        for (requested, count) in [
+            (0, 1),
+            (1, 1),
+            (3, 3),
+            (max, max),
+            (max + 1, max),
+            (1_000_000, max),
+            (usize::MAX, max),
+        ] {
+            let waiters = NotifyWaiters::new(requested);
+            assert_eq!(waiters.inner.buddy_orders.len(), count);
+            let mut reg = Box::pin(waiters.buddy_register(usize::MAX));
+            reg.as_mut().prepare();
+            waiters.inner.buddy_wake(count - 1);
+            assert_eq!(reg.rx.as_mut().unwrap().try_recv(), Ok(count - 1));
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn poisoned_queue_still_delivers_to_existing_and_new_waiters() {
+        let waiters = NotifyWaiters::new(1);
+        let mut first = Box::pin(waiters.buddy_register(0));
+        first.as_mut().prepare();
+        let slot = &waiters.inner.buddy_orders[0];
+        std::thread::scope(|scope| {
+            let poison = scope.spawn(|| {
+                let _guard = slot.queue.lock().unwrap();
+                panic!("poison the buddy order queue");
+            });
+            assert!(poison.join().is_err());
+        });
+        let mut closed = Box::pin(waiters.buddy_register(0));
+        closed.as_mut().prepare();
+        let mut second = Box::pin(waiters.buddy_register(0));
+        second.as_mut().prepare();
+
+        waiters.inner.buddy_wake(0);
+        assert_eq!(first.rx.as_mut().unwrap().try_recv(), Ok(0));
+
+        // Drop the receiver while the entry is still LIVE so buddy_wake claims
+        // it, observes a failed send, and re-acquires the poisoned queue lock.
+        closed.rx = None;
+        waiters.inner.buddy_wake(0);
+        assert_eq!(second.rx.as_mut().unwrap().try_recv(), Ok(0));
+        assert_eq!(slot.count.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn spill_releases_once_when_a_custom_waiter_unwinds() {
+        struct PanickingWaiter(NotifyWaiters);
+
+        impl Waiter for PanickingWaiter {
+            type Registration = NotifyRegistration;
+
+            fn register(&self) -> Self::Registration {
+                Waiter::register(&self.0)
+            }
+
+            fn wake(&self) {
+                panic!("custom wake failed");
+            }
+        }
+
+        let arena = FixedArena::with_slot_capacity(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .auto_spill()
+            .build_async_with(PanickingWaiter(NotifyWaiters::new(1)))
+            .unwrap();
+        let mut buf = arena.allocate().unwrap();
+        buf.put_slice(b"a");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.put_slice(b"b")));
+        assert!(result.is_err());
+        assert!(buf.is_spilled());
+        assert_eq!(buf.freeze().as_ref(), b"a");
+        assert_eq!(arena.metrics().frees, 1);
+    }
 
     // -- CountingWaiters: implements Waiter (fixed) and BuddyWaiter (buddy) --
 
@@ -3397,7 +3500,7 @@ mod loom_tests {
 
     use loom::thread;
 
-    use super::{LIVE, REVOKED, WOKEN, WaiterEntry};
+    use super::{Claim, LIVE, REVOKED, WOKEN, WaiterEntry};
     use crate::sync::Arc;
     use crate::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3423,7 +3526,7 @@ mod loom_tests {
     /// the reference of the caller first, so the thread that releases its
     /// reference last drops the entry. Returns the transition that each thread
     /// won, if any, and the drop count of the payload.
-    fn race(claims: &[Option<u8>]) -> (Vec<Option<u8>>, usize) {
+    fn race(claims: &[Option<Claim>]) -> (Vec<Option<Claim>>, usize) {
         let (entry, drops) = entry();
         let handles: Vec<_> = claims
             .iter()
@@ -3449,11 +3552,11 @@ mod loom_tests {
             let (entry, drops) = entry();
             let wake = {
                 let entry = Arc::clone(&entry);
-                thread::spawn(move || entry.claim(WOKEN).map(drop).is_some())
+                thread::spawn(move || entry.claim(Claim::Wake).map(drop).is_some())
             };
             let cancel = {
                 let entry = Arc::clone(&entry);
-                thread::spawn(move || entry.claim(REVOKED).map(drop).is_some())
+                thread::spawn(move || entry.claim(Claim::Revoke).map(drop).is_some())
             };
             let woke = wake.join().unwrap();
             let revoked = cancel.join().unwrap();
@@ -3462,8 +3565,8 @@ mod loom_tests {
             let expected = if woke { WOKEN } else { REVOKED };
             assert_eq!(entry.state.load(Ordering::Relaxed), expected);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
-            assert!(entry.claim(WOKEN).is_none());
-            assert!(entry.claim(REVOKED).is_none());
+            assert!(entry.claim(Claim::Wake).is_none());
+            assert!(entry.claim(Claim::Revoke).is_none());
             drop(entry);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
         });
@@ -3474,7 +3577,7 @@ mod loom_tests {
     #[test]
     fn loom_waiter_entry_wake_cancel_and_drop() {
         loom::model(|| {
-            let (winners, drops) = race(&[Some(WOKEN), Some(REVOKED), None]);
+            let (winners, drops) = race(&[Some(Claim::Wake), Some(Claim::Revoke), None]);
             let won: Vec<_> = winners.into_iter().flatten().collect();
             assert_eq!(won.len(), 1, "sender handed out {} times", won.len());
             assert_eq!(drops, 1);
@@ -3498,7 +3601,7 @@ mod loom_tests {
     #[test]
     fn loom_waiter_entry_duplicate_wake_claims_hand_out_once() {
         loom::model(|| {
-            let (winners, drops) = race(&[Some(WOKEN), Some(WOKEN)]);
+            let (winners, drops) = race(&[Some(Claim::Wake), Some(Claim::Wake)]);
             assert_eq!(winners.iter().flatten().count(), 1);
             assert_eq!(drops, 1);
         });
