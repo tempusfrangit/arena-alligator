@@ -723,6 +723,16 @@ impl<R: ElasticRing> RingController<R> {
         self.try_expand_with_abort(reason, provision, || {})
     }
 
+    #[inline]
+    fn is_provision_backed_off(&self, reason: ExpandReason) -> bool {
+        self.counters
+            .provision_backoff_remaining
+            .0
+            .load(Ordering::Relaxed)
+            > 0
+            && !(matches!(reason, ExpandReason::FullAt { .. }) && self.total_live() == 0)
+    }
+
     /// Same as `try_expand`, invoking `on_abort` outside `TransitionGuard` if
     /// provisioning fails or unwinds AND at least one concurrent caller
     /// observed `AlreadyProvisioning` during this provisioning attempt.
@@ -746,13 +756,7 @@ impl<R: ElasticRing> RingController<R> {
         // caller after a transient failure recovers immediately once active
         // rings drain. O(1) reopen of a `Quiescing` ring is never suppressed.
         if self.slots[fast_target].state() == RingState::Empty
-            && self
-                .counters
-                .provision_backoff_remaining
-                .0
-                .load(Ordering::Relaxed)
-                > 0
-            && !(matches!(reason, ExpandReason::FullAt { .. }) && self.total_live() == 0)
+            && self.is_provision_backed_off(reason)
         {
             return ExpandOutcome::NotNeeded;
         }
@@ -815,6 +819,10 @@ impl<R: ElasticRing> RingController<R> {
                             return ExpandOutcome::Reopened(target);
                         }
                         ReopenOutcome::BeginProvisioning => {
+                            if self.is_provision_backed_off(reason) {
+                                self.slots[target].abort_provisioning(&guard);
+                                return ExpandOutcome::NotNeeded;
+                            }
                             self.provisioning_contention.store(false, Ordering::Relaxed);
                             target
                         }
@@ -822,6 +830,12 @@ impl<R: ElasticRing> RingController<R> {
                     }
                 }
                 RingState::Empty => {
+                    // Recheck provider backoff under `TransitionGuard` so a
+                    // concurrent caller that passed the lock-free pre-check
+                    // before another caller failed cannot bypass backoff.
+                    if self.is_provision_backed_off(reason) {
+                        return ExpandOutcome::NotNeeded;
+                    }
                     self.slots[target].begin_provisioning_from_empty(&guard);
                     self.provisioning_contention.store(false, Ordering::Relaxed);
                     target
