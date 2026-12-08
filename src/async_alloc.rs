@@ -419,7 +419,10 @@ impl NotifyWaitersInner {
         // take other blocks, and then the waiter of that order stays parked
         // while this block is free.
         for order in candidates {
-            let mut queue = self.buddy_orders[order].queue.lock().unwrap();
+            let mut queue = self.buddy_orders[order]
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A revoked entry or a failed send belongs to a cancelled
             // registration and is not a delivery. The loop pops each such
             // entry one time only, so the skips cost at most one pop per
@@ -442,7 +445,10 @@ impl NotifyWaitersInner {
                     }
                     // A receiver cancellation can occur after the CAS succeeds. Then the
                     // send fails, and the loop retries the same order.
-                    queue = self.buddy_orders[order].queue.lock().unwrap();
+                    queue = self.buddy_orders[order]
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
         }
@@ -632,7 +638,10 @@ impl WaitRegistration for BuddyRegistration {
             && let Some(entry) = this.pending_entry.take()
         {
             let slot = &this.waiters.buddy_orders[this.order];
-            let mut queue = slot.queue.lock().unwrap();
+            let mut queue = slot
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Cancellation takes no lock, so it leaves revoked entries in the
             // queue. This path removes the revoked entries at the head, one
             // pop for each, and stores the head timestamp. A pop drops no
@@ -946,6 +955,29 @@ mod tests {
             waiters.inner.buddy_wake(count - 1);
             assert_eq!(reg.rx.as_mut().unwrap().try_recv(), Ok(count - 1));
         }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn poisoned_queue_still_delivers_to_existing_and_new_waiters() {
+        let waiters = NotifyWaiters::new(1);
+        let mut first = Box::pin(waiters.buddy_register(0));
+        first.as_mut().prepare();
+        let slot = &waiters.inner.buddy_orders[0];
+        std::thread::scope(|scope| {
+            let poison = scope.spawn(|| {
+                let _guard = slot.queue.lock().unwrap();
+                panic!("poison the buddy order queue");
+            });
+            assert!(poison.join().is_err());
+        });
+        let mut second = Box::pin(waiters.buddy_register(0));
+        second.as_mut().prepare();
+        for mut reg in [first, second] {
+            waiters.inner.buddy_wake(0);
+            assert_eq!(reg.rx.as_mut().unwrap().try_recv(), Ok(0));
+        }
+        assert_eq!(slot.count.load(Ordering::Acquire), 0);
     }
 
     // -- CountingWaiters: implements Waiter (fixed) and BuddyWaiter (buddy) --
