@@ -321,7 +321,7 @@ impl RawRegion {
             return Ok(Bytes::new());
         }
 
-        // SAFETY: owner is valid and taken exactly once during freeze.
+        // SAFETY: allocation is valid and taken exactly once during freeze.
         let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let ptr = self.ptr;
         let offset = self.offset + range.start;

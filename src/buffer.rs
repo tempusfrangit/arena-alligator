@@ -144,7 +144,7 @@ impl Buffer {
         }
 
         let ptr = self.ptr;
-        // SAFETY: owner is valid and taken exactly once during freeze.
+        // SAFETY: allocation is valid and taken exactly once during freeze.
         let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let offset = self.offset;
         let len = self.len;
