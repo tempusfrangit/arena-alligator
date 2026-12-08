@@ -79,25 +79,25 @@ impl BuddyHint {
     pub(crate) fn resolve(&self, block_len: usize) -> Result<(usize, usize), BuildError> {
         match *self {
             BuddyHint::MinAlloc(min) => {
-                let min_block = min.get().next_power_of_two();
-                let min_block = if min_block > block_len {
-                    let down = prev_power_of_two(min.get());
-                    if down == 0 || down > block_len {
-                        return Err(BuildError::ZeroUsableSlots);
+                let min_block = match min.get().checked_next_power_of_two() {
+                    Some(up) if up <= block_len => up,
+                    _ => {
+                        let down = prev_power_of_two(min.get());
+                        if down == 0 || down > block_len {
+                            return Err(BuildError::ZeroUsableSlots);
+                        }
+                        down
                     }
-                    down
-                } else {
-                    min_block
                 };
 
                 let mut max_order = 0;
-                while min_block << (max_order + 1) <= block_len {
+                let mut total_usable = min_block;
+                while let Some(next) = total_usable.checked_mul(2) {
+                    if next > block_len {
+                        break;
+                    }
+                    total_usable = next;
                     max_order += 1;
-                }
-
-                let total_usable = min_block << max_order;
-                if total_usable == 0 {
-                    return Err(BuildError::ZeroUsableSlots);
                 }
 
                 Ok((min_block, max_order))
@@ -192,6 +192,29 @@ mod tests {
         let (min_block, max_order) = hint.resolve(4096).unwrap();
         assert_eq!(min_block, 4096);
         assert_eq!(max_order, 0); // only one block
+    }
+
+    #[test]
+    fn buddy_hint_next_pow2_overflow_returns_err() {
+        for raw in [(usize::MAX >> 1) + 2, usize::MAX] {
+            let hint = BuddyHint::min_alloc(NonZeroUsize::new(raw).unwrap());
+            assert_eq!(hint.resolve(4096), Err(BuildError::ZeroUsableSlots));
+            assert_eq!(hint.resolve(0), Err(BuildError::ZeroUsableSlots));
+        }
+    }
+
+    #[test]
+    fn buddy_hint_high_bit_block_len_does_not_overflow() {
+        let top_pow2 = 1usize << (usize::BITS - 1);
+
+        let hint = BuddyHint::min_alloc(NonZeroUsize::MIN);
+        assert_eq!(hint.resolve(usize::MAX), Ok((1, usize::BITS as usize - 1)));
+
+        for raw in [top_pow2, (usize::MAX >> 1) + 2, usize::MAX] {
+            let hint = BuddyHint::min_alloc(NonZeroUsize::new(raw).unwrap());
+            assert_eq!(hint.resolve(top_pow2), Ok((top_pow2, 0)));
+            assert_eq!(hint.resolve(usize::MAX), Ok((top_pow2, 0)));
+        }
     }
 
     #[test]
