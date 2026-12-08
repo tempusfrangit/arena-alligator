@@ -50,6 +50,7 @@ impl AtomicBitmap {
     }
 
     /// Create a new bitmap with `slot_count` slots, all initially allocated.
+    #[cfg(test)]
     pub(crate) fn new_empty(slot_count: usize) -> Self {
         Self::try_with_allocation_state(slot_count, false)
             .expect("bitmap allocation failed during construction")

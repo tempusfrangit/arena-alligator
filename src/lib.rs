@@ -163,8 +163,9 @@ pub use dealloc::{Dealloc, HeapDealloc, NoDealloc};
 pub use elastic::{
     DEFAULT_BURST_OVERRIDE_BPS, DEFAULT_EXPAND_BACKOFF_OPS, DEFAULT_EXPAND_THRESHOLD_BPS,
     DEFAULT_EXPANSION_COEFFICIENT, DEFAULT_MIN_RING_HOLD_OPS, DEFAULT_QUIESCE_THRESHOLD_BPS,
-    ElasticFixedArena, ElasticFixedArenaBuilder, ElasticFixedMetrics, ElasticPolicy,
-    PlacementPolicy, RingRegion, RingSpec,
+    ElasticBuddyArena, ElasticBuddyArenaBuilder, ElasticBuddyMetrics, ElasticFixedArena,
+    ElasticFixedArenaBuilder, ElasticFixedMetrics, ElasticPolicy, PlacementPolicy, RingRegion,
+    RingSpec,
 };
 pub use error::{AllocError, BufferFullError, BuildError};
 

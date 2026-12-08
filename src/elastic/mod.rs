@@ -1,11 +1,14 @@
 //! Elastic rings: dynamic multi-ring expansion and contraction.
 
+pub(crate) mod buddy;
 mod controller;
 pub(crate) mod fixed;
 mod policy;
 mod provider;
 mod slot;
 
+#[cfg(test)]
+mod buddy_tests;
 #[cfg(test)]
 mod fixed_tests;
 #[cfg(test)]
@@ -14,6 +17,9 @@ mod tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
 
+#[cfg(feature = "hazmat-raw-access")]
+pub use buddy::RawElasticBuddyArena;
+pub use buddy::{ElasticBuddyArena, ElasticBuddyArenaBuilder, ElasticBuddyMetrics};
 #[allow(unused_imports)]
 pub use controller::ElasticRingMetrics;
 #[cfg(feature = "hazmat-raw-access")]
