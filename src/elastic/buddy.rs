@@ -215,8 +215,13 @@ impl Drop for ClaimedBlockGuard {
         // double-panic abort.
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &ring.inner.wake_handle {
+            let wake_order = if final_order < ring.global_max_order && managed.can_expand() {
+                ring.global_max_order
+            } else {
+                final_order
+            };
             crate::async_alloc::wake_containing_secondary_panic(|| {
-                wake_handle.wake(final_order);
+                wake_handle.wake(wake_order);
             });
         }
         #[cfg(not(feature = "async-alloc"))]
