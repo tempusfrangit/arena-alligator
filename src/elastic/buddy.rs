@@ -166,8 +166,9 @@ struct ClaimedBlock {
 /// RAII rollback guard for a claimed buddy block during post-claim work
 /// (`zero_if_cold`, `wake_for_split`, `maybe_preemptive_expand`).
 ///
-/// Reclaims the block on unwind WITHOUT invoking `BuddyWaiter::wake` so a
-/// repeat-panicking waiter callback cannot trigger a double-panic abort.
+/// Publishes the coalesced block back to the bitmap on unwind and notifies
+/// waiters while containing any secondary custom-waiter panic so unwinding
+/// cannot abort.
 struct ClaimedBlockGuard {
     managed: ManuallyDrop<RingArc<ManagedRing<BuddyRing>>>,
     order: usize,
@@ -216,7 +217,9 @@ impl Drop for ClaimedBlockGuard {
         }
         #[cfg(not(feature = "async-alloc"))]
         let _ = final_order;
-        ring.maybe_quiesce();
+        if managed.has_quiesce_candidate() {
+            ring.maybe_quiesce();
+        }
     }
 }
 
@@ -640,24 +643,26 @@ impl ElasticBuddyArena {
                 let ring = managed.ring();
                 let target_order = ring.inner.order_for_request(len.get())?;
                 let (order, block_idx) = ring.inner.try_claim_block(target_order)?;
+                // Split immediately before updating counters or exiting
+                // `SlotEntrant` so split remainders become visible to
+                // concurrent probes without triggering false `FullAt`
+                // expansions or `ArenaFull`.
+                let (final_order, final_block_idx, splits) =
+                    ring.inner.split_down_raw(order, block_idx, target_order);
                 let target_size = ring.inner.block_size(target_order);
                 ring.live.add(target_size);
                 self.inner
                     .agg
                     .allocations_ok
                     .fetch_add(1, Ordering::Relaxed);
-                Some((managed.clone(), order, block_idx, target_order))
+                if splits > 0 {
+                    self.inner.agg.splits.fetch_add(splits, Ordering::Relaxed);
+                }
+                Some((managed.clone(), final_order, final_block_idx, splits))
             }) {
-                Ok((managed, order, block_idx, target_order)) => {
-                    // Split outside `SlotEntrant` while `managed` keeps the
-                    // ring alive.
-                    let (final_order, final_block_idx, splits) = managed
-                        .ring()
-                        .inner
-                        .split_down_raw(order, block_idx, target_order);
-                    if splits > 0 {
-                        self.inner.agg.splits.fetch_add(splits, Ordering::Relaxed);
-                    }
+                Ok((managed, final_order, final_block_idx, splits)) => {
+                    #[cfg(not(feature = "async-alloc"))]
+                    let _ = splits;
                     return Ok(ClaimedBlock {
                         managed,
                         order: final_order,

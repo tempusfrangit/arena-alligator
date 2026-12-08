@@ -108,7 +108,9 @@ impl Allocation {
                 }
                 #[cfg(not(feature = "async-alloc"))]
                 let _ = final_order;
-                r.maybe_quiesce();
+                if ring.has_quiesce_candidate() {
+                    r.maybe_quiesce();
+                }
             }
         }
     }

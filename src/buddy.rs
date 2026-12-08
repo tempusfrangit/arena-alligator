@@ -47,6 +47,9 @@ unsafe impl Sync for BuddyArenaInner {}
 
 impl Drop for BuddyArenaInner {
     fn drop(&mut self) {
+        // Drop caller metadata (e.g. RDMA `ibv_mr` or DMA registrations)
+        // BEFORE releasing backing memory via `Dealloc::dealloc`.
+        self.meta = None;
         // SAFETY: ErasedDealloc::dealloc is called exactly once (here).
         unsafe {
             let dealloc =
