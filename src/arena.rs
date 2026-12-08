@@ -357,6 +357,7 @@ impl FixedArena {
         let per_slot = arena_capacity.get().div_ceil(slot_count.get());
         FixedArenaBuilder {
             slot_count,
+            // Ceiling division of two positive sizes always yields at least one byte.
             slot_capacity: NonZeroUsize::new(per_slot).unwrap_or(NonZeroUsize::MIN),
             config: BuildConfig::new(),
             _mode: core::marker::PhantomData,
