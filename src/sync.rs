@@ -89,6 +89,22 @@ pub(crate) mod ring_ref {
 
     const MAX_REFCOUNT: usize = isize::MAX as usize;
 
+    /// Matches `alloc::sync::Arc`: prevent an unsafe refcount wrap to 0 without
+    /// introducing a release-mode `panic!` path.
+    #[cold]
+    fn abort_refcount_overflow() -> ! {
+        #[cfg(feature = "std")]
+        {
+            std::process::abort()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     #[repr(C)]
     struct RingArcInner<T> {
         strong: AtomicUsize,
@@ -179,7 +195,7 @@ pub(crate) mod ring_ref {
             let prev = strong.fetch_add(1, Ordering::Relaxed);
             if prev > MAX_REFCOUNT {
                 strong.fetch_sub(1, Ordering::Relaxed);
-                panic!("RingArc strong refcount overflow");
+                abort_refcount_overflow();
             }
             Self {
                 ptr: self.ptr,
@@ -236,7 +252,7 @@ pub(crate) mod ring_ref {
             let prev = weak.fetch_add(1, Ordering::Relaxed);
             if prev > MAX_REFCOUNT {
                 weak.fetch_sub(1, Ordering::Relaxed);
-                panic!("RingWeak refcount overflow");
+                abort_refcount_overflow();
             }
             Self {
                 ptr: self.ptr,
@@ -261,10 +277,9 @@ pub(crate) mod ring_ref {
             let strong = unsafe { &*addr_of!((*self.ptr.as_ptr()).strong) };
             let mut cur = strong.load(Ordering::Relaxed);
             loop {
-                if cur == 0 {
+                if cur == 0 || cur > MAX_REFCOUNT {
                     return None;
                 }
-                assert!(cur <= MAX_REFCOUNT, "RingArc strong refcount overflow");
                 match strong.compare_exchange_weak(
                     cur,
                     cur + 1,
@@ -290,7 +305,7 @@ pub(crate) mod ring_ref {
         let prev = weak.fetch_add(1, Ordering::Relaxed);
         if prev > MAX_REFCOUNT {
             weak.fetch_sub(1, Ordering::Relaxed);
-            panic!("RingWeak refcount overflow");
+            abort_refcount_overflow();
         }
         RingWeak {
             ptr: arc.ptr,
@@ -502,36 +517,16 @@ pub(crate) mod ring_ref {
             }
         }
 
-        #[cfg(feature = "std")]
         #[test]
-        fn ring_arc_overflow_panic_leaves_refcounts_unchanged() {
+        fn ring_weak_upgrade_overflow_returns_none_without_wrapping() {
             let arc = RingArc::try_new(123usize).ok().unwrap();
             let weak = downgrade(&arc);
 
             let strong_ref = unsafe { &*addr_of!((*arc.ptr.as_ptr()).strong) };
-            let weak_ref = unsafe { &*addr_of!((*arc.ptr.as_ptr()).weak) };
-
-            // Strong overflow on `RingArc::clone`.
             strong_ref.store(MAX_REFCOUNT + 1, Ordering::Relaxed);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = arc.clone();
-            }));
-            assert!(res.is_err());
+            assert!(weak.upgrade().is_none());
             assert_eq!(strong_ref.load(Ordering::Relaxed), MAX_REFCOUNT + 1);
             strong_ref.store(1, Ordering::Relaxed);
-
-            // Weak overflow on `RingWeak::clone` and `downgrade`.
-            weak_ref.store(MAX_REFCOUNT + 1, Ordering::Relaxed);
-            let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = weak.clone();
-            }));
-            let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = downgrade(&arc);
-            }));
-            assert!(res1.is_err());
-            assert!(res2.is_err());
-            assert_eq!(weak_ref.load(Ordering::Relaxed), MAX_REFCOUNT + 1);
-            weak_ref.store(2, Ordering::Relaxed);
 
             drop(weak);
             drop(arc);
