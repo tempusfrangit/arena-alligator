@@ -336,6 +336,10 @@ pub(crate) struct RingController<R: ElasticRing> {
     /// Highest ring index currently in `Allocating`. `0..=alloc_top` are all
     /// `Allocating`.
     alloc_top: CacheAligned<AtomicUsize>,
+    /// Highest ring index ever provisioned. Bounds `total_live()` scans while
+    /// `quiescing_rings > 0` so unopened rings up to `max_rings` are never
+    /// touched.
+    high_water_slot: CacheAligned<AtomicUsize>,
     /// Round-robin starting cursor across `0..=alloc_top`.
     cursor: CacheAligned<AtomicUsize>,
     /// Remaining frees before the newest active ring is eligible to quiesce.
@@ -481,6 +485,7 @@ impl<R: ElasticRing> RingController<R> {
             prefix_cap: prefix_cap.into_boxed_slice(),
             policy,
             alloc_top: CacheAligned(AtomicUsize::new(0)),
+            high_water_slot: CacheAligned(AtomicUsize::new(0)),
             cursor: CacheAligned(AtomicUsize::new(0)),
             hold_remaining: CacheAligned(AtomicUsize::new(0)),
             transition_lock: CacheAligned(AtomicBool::new(false)),
@@ -507,12 +512,27 @@ impl<R: ElasticRing> RingController<R> {
         self.slots[slot_idx].state()
     }
 
-    /// Sum of live units across all slots (both `Allocating` and `Quiescing`).
+    /// Sum of live units across all rings that can hold live allocations
+    /// (`Allocating` and `Quiescing`), bounded so unopened rings up to
+    /// `max_rings` are never scanned on the hot path.
     #[inline]
     pub(crate) fn total_live(&self) -> usize {
-        self.slot_live
-            .iter()
-            .fold(0usize, |acc, c| acc.saturating_add(c.load()))
+        // Load `alloc_top` (Acquire) BEFORE `quiescing_rings` (Acquire):
+        // `try_quiesce_top_once` increments `quiescing_rings` (Release) BEFORE
+        // decrementing `alloc_top` (Release), so any reader observing the
+        // decremented `alloc_top` is guaranteed to observe `quiescing_rings > 0`
+        // unless the quiesced ring has already finished dropping (live == 0).
+        let top = self.alloc_top.0.load(Ordering::Acquire);
+        let upper = if self.counters.quiescing_rings.load(Ordering::Acquire) == 0 {
+            top
+        } else {
+            self.high_water_slot.0.load(Ordering::Acquire).max(top)
+        };
+        let mut sum = 0usize;
+        for slot in &self.slot_live[..=upper] {
+            sum = sum.saturating_add(slot.load());
+        }
+        sum
     }
 
     /// Record one allocation attempt against the post-drop expansion backoff
@@ -720,6 +740,7 @@ impl<R: ElasticRing> RingController<R> {
             self.hold_remaining
                 .0
                 .store(self.policy.get_min_ring_hold_ops(), Ordering::Relaxed);
+            self.high_water_slot.0.fetch_max(target, Ordering::Release);
             self.alloc_top.0.store(target, Ordering::Release);
         }
 
@@ -826,7 +847,7 @@ impl<R: ElasticRing> RingController<R> {
         let cap = self.capacities[k];
         self.counters
             .quiescing_rings
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Release);
         self.counters
             .draining_capacity
             .fetch_add(cap, Ordering::Relaxed);

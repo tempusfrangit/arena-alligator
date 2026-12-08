@@ -572,3 +572,52 @@ fn loom_metrics_live_capacity_never_dips_across_reopen() {
         assert_eq!(final_m.drops, 1);
     });
 }
+
+/// Race: `total_live()` reading bounded live units concurrently with
+/// `maybe_quiesce()` moving ring 1 from `Allocating` to `Quiescing`. Ring 1's
+/// live allocation must remain visible in `total_live()` on every interleaving.
+#[test]
+fn loom_total_live_counts_draining_ring_during_quiesce() {
+    loom::model(|| {
+        let (ctrl, drops) = new_ctrl(&[10, 10, 10, 10]);
+
+        assert_eq!(
+            ctrl.try_expand::<()>(ExpandReason::FullAt { observed_top: 0 }, |_, live| {
+                Ok(ModelRing::new(10, live, Arc::clone(&drops)))
+            }),
+            ExpandOutcome::Expanded(1)
+        );
+        let pin1 = ctrl
+            .probe_alloc(|managed| {
+                if managed.slot_idx() == 1 {
+                    managed.ring().live.add(3);
+                    Some(Pin {
+                        ring: managed.clone(),
+                        units: 3,
+                    })
+                } else {
+                    None
+                }
+            })
+            .expect("pinned ring 1");
+
+        let c1 = Arc::clone(&ctrl);
+        let t1 = thread::spawn(move || {
+            assert_eq!(c1.maybe_quiesce(), 1);
+        });
+
+        let c2 = Arc::clone(&ctrl);
+        let t2 = thread::spawn(move || {
+            assert_eq!(
+                c2.total_live(),
+                3,
+                "total_live missed live units on ring transitioning to Quiescing"
+            );
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        drop(pin1);
+        assert_eq!(ctrl.total_live(), 0);
+    });
+}
