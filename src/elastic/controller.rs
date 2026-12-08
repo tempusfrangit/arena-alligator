@@ -127,6 +127,7 @@ struct ControllerCounters {
     reopens: AtomicUsize,
     quiesces: AtomicUsize,
     drops: AtomicUsize,
+    provision_failures: AtomicUsize,
     backoff_remaining: CacheAligned<AtomicUsize>,
     expand_backoff_ops: usize,
     /// Packed bitset of rings currently in `Quiescing` (`1` bit per slot).
@@ -171,6 +172,7 @@ impl ControllerCounters {
             reopens: AtomicUsize::new(0),
             quiesces: AtomicUsize::new(0),
             drops: AtomicUsize::new(0),
+            provision_failures: AtomicUsize::new(0),
             backoff_remaining: CacheAligned(AtomicUsize::new(0)),
             expand_backoff_ops,
             quiescing_bits: quiescing_bits.into_boxed_slice(),
@@ -200,6 +202,15 @@ impl ControllerCounters {
             .fetch_sub(capacity, Ordering::Relaxed);
         self.live_capacity.fetch_sub(capacity, Ordering::Relaxed);
         self.drops.fetch_add(1, Ordering::Relaxed);
+        if self.expand_backoff_ops > 0 {
+            self.backoff_remaining
+                .0
+                .store(self.expand_backoff_ops, Ordering::Relaxed);
+        }
+    }
+
+    fn on_provision_failed(&self) {
+        self.provision_failures.fetch_add(1, Ordering::Relaxed);
         if self.expand_backoff_ops > 0 {
             self.backoff_remaining
                 .0
@@ -373,6 +384,8 @@ pub struct ElasticRingMetrics {
     pub quiesces: u64,
     /// Cumulative quiesced rings whose backing memory has dropped.
     pub drops: u64,
+    /// Cumulative ring provisioning failures (provider errors and metadata OOM).
+    pub provision_failures: u64,
 }
 
 /// Multi-ring elastic state machine controller.
@@ -707,9 +720,19 @@ impl<R: ElasticRing> RingController<R> {
     ) -> ExpandOutcome<E> {
         // Lock-free fast pre-check before touching `transition_lock`.
         let top = self.counters.alloc_top.0.load(Ordering::Acquire);
-        match self.check_expand_needed(top, reason) {
-            ExpandOutcome::Expanded(_) => {}
+        let fast_target = match self.check_expand_needed(top, reason) {
+            ExpandOutcome::Expanded(target) => target,
             other => return other,
+        };
+        // Preemptive (`Threshold`) expansions do not park an async waiter and
+        // therefore do not need to arm `provisioning_contention` under
+        // `TransitionGuard`. Skip the spinlock completely when `fast_target`
+        // is already `Provisioning`. (`Quiescing` still enters the lock to
+        // attempt O(1) `Weak::upgrade()` reopen.)
+        if matches!(reason, ExpandReason::Threshold { .. })
+            && self.slots[fast_target].state() == RingState::Provisioning
+        {
+            return ExpandOutcome::AlreadyProvisioning;
         }
 
         // Metadata-only critical section to claim `target = top + 1`.
@@ -788,7 +811,10 @@ impl<R: ElasticRing> RingController<R> {
         let mut provision_guard = ProvisionGuard::new(self, target, on_abort);
         let ring = match provision(target, self.slot_live[target].clone()) {
             Ok(ring) => ring,
-            Err(err) => return ExpandOutcome::ProvisionFailed(err),
+            Err(err) => {
+                self.counters.on_provision_failed();
+                return ExpandOutcome::ProvisionFailed(err);
+            }
         };
         debug_assert_eq!(
             ring.capacity(),
@@ -805,6 +831,7 @@ impl<R: ElasticRing> RingController<R> {
             // `managed` drops here, running `R::drop` (`Dealloc::dealloc`) and
             // resetting `slot_teardown_done[target] = true`. `provision_guard`
             // reverts `slots[target]` to `Empty` on return.
+            self.counters.on_provision_failed();
             return ExpandOutcome::OutOfMemory;
         };
 
@@ -988,6 +1015,7 @@ impl<R: ElasticRing> RingController<R> {
             reopens: self.counters.reopens.load(Ordering::Relaxed) as u64,
             quiesces: self.counters.quiesces.load(Ordering::Relaxed) as u64,
             drops: self.counters.drops.load(Ordering::Relaxed) as u64,
+            provision_failures: self.counters.provision_failures.load(Ordering::Relaxed) as u64,
         }
     }
 }
