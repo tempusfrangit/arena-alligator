@@ -314,9 +314,9 @@ impl Drop for ClaimedSlotGuard {
         // unwinding cannot double-panic abort.
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &ring.inner.wake_handle {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::async_alloc::wake_containing_secondary_panic(|| {
                 wake_handle.wake();
-            }));
+            });
         }
         if managed.has_quiesce_candidate() {
             ring.maybe_quiesce();
@@ -447,7 +447,6 @@ impl ElasticFixedArena {
     }
 
     #[cfg(feature = "async-alloc")]
-    #[allow(dead_code)]
     pub(crate) fn waiting(&self) -> &AtomicUsize {
         &self.inner.waiting
     }
@@ -743,7 +742,6 @@ impl<Mode> ElasticFixedArenaBuilder<Mode> {
     }
 
     #[cfg(feature = "async-alloc")]
-    #[allow(dead_code)]
     fn build_elastic_async_parts<W: crate::async_alloc::Waiter>(
         self,
         waiters: W,
@@ -783,6 +781,24 @@ impl ElasticFixedArenaBuilder<Standard> {
             None,
         )
     }
+
+    /// Build an async-capable elastic fixed-slot arena with the default
+    /// [`NotifyWaiters`](crate::NotifyWaiters) notification strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::AsyncElasticFixedArena, BuildError> {
+        self.build_async_with(crate::NotifyWaiters::new(1))
+    }
+
+    /// Build an async-capable elastic fixed-slot arena with a custom
+    /// [`Waiter`](crate::Waiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::Waiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::AsyncElasticFixedArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(waiters)?;
+        Ok(crate::AsyncElasticFixedArena::new(arena, waiters))
+    }
 }
 
 impl ElasticFixedArenaBuilder<AutoSpill> {
@@ -792,6 +808,24 @@ impl ElasticFixedArenaBuilder<AutoSpill> {
             #[cfg(feature = "async-alloc")]
             None,
         )
+    }
+
+    /// Build an async-capable elastic fixed-slot arena with auto-spill and the
+    /// default [`NotifyWaiters`](crate::NotifyWaiters) strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::AsyncElasticFixedArena, BuildError> {
+        self.build_async_with(crate::NotifyWaiters::new(1))
+    }
+
+    /// Build an async-capable elastic fixed-slot arena with auto-spill and a
+    /// custom [`Waiter`](crate::Waiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::Waiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::AsyncElasticFixedArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(waiters)?;
+        Ok(crate::AsyncElasticFixedArena::new(arena, waiters))
     }
 }
 
@@ -850,6 +884,27 @@ impl ElasticFixedArenaBuilder<HazmatRaw> {
             None,
         )
         .map(RawElasticFixedArena)
+    }
+
+    /// Build an async raw-access elastic fixed-slot arena with the default
+    /// [`NotifyWaiters`](crate::NotifyWaiters) notification strategy.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async(self) -> Result<crate::hazmat::AsyncRawElasticFixedArena, BuildError> {
+        self.build_async_with(crate::NotifyWaiters::new(1))
+    }
+
+    /// Build an async raw-access elastic fixed-slot arena with a custom
+    /// [`Waiter`](crate::Waiter) implementation.
+    #[cfg(feature = "async-alloc")]
+    pub fn build_async_with<W: crate::async_alloc::Waiter>(
+        self,
+        waiters: W,
+    ) -> Result<crate::hazmat::AsyncRawElasticFixedArena<W>, BuildError> {
+        let (arena, waiters) = self.build_elastic_async_parts(waiters)?;
+        Ok(crate::hazmat::AsyncRawElasticFixedArena::new(
+            RawElasticFixedArena(arena),
+            waiters,
+        ))
     }
 }
 

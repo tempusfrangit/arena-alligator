@@ -1236,7 +1236,9 @@ impl BuddyArenaInner {
         }
         #[cfg(feature = "async-alloc")]
         if let Some(wake_handle) = &self.wake_handle {
-            wake_handle.wake(final_order);
+            crate::async_alloc::wake_containing_secondary_panic(|| {
+                wake_handle.wake(final_order);
+            });
         }
         #[cfg(not(feature = "async-alloc"))]
         let _ = final_order;

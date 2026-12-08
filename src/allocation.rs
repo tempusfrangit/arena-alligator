@@ -27,6 +27,17 @@ pub(crate) enum Allocation {
     },
 }
 
+struct Defer<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for Defer<F> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 impl Allocation {
     pub(crate) fn release(&self) {
         match *self {
@@ -52,7 +63,7 @@ impl Allocation {
                 inner.bitmap.free(slot_idx);
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &inner.wake_handle {
-                    wake_handle.wake();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
             }
             Self::ElasticFixed { ref ring, slot_idx } => {
@@ -72,12 +83,17 @@ impl Allocation {
                 }
                 r.record_slot_freed();
                 r.inner.bitmap.free(slot_idx);
+                // Run `maybe_quiesce` after waking waiters so ring teardown
+                // never delays wake delivery, while still executing if a
+                // custom waiter panics.
+                let _quiesce = Defer(Some(|| {
+                    if ring.has_quiesce_candidate() {
+                        r.maybe_quiesce();
+                    }
+                }));
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &r.inner.wake_handle {
-                    wake_handle.wake();
-                }
-                if ring.has_quiesce_candidate() {
-                    r.maybe_quiesce();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
             }
             Self::Buddy {
@@ -102,15 +118,29 @@ impl Allocation {
                 if coalesces > 0 {
                     r.record_coalesces(coalesces);
                 }
+                let _quiesce = Defer(Some(|| {
+                    if ring.has_quiesce_candidate() {
+                        r.maybe_quiesce();
+                    }
+                }));
                 #[cfg(feature = "async-alloc")]
                 if let Some(wake_handle) = &r.inner.wake_handle {
-                    wake_handle.wake(final_order);
+                    // Higher-order waiters parked after a transient expansion
+                    // failure (on either equal-sized or scaled rings) cannot be
+                    // woken by smaller-order frees alone. While more rings can
+                    // still open, widen the wake to `global_max_order` so a
+                    // recovered provider can satisfy those waiters.
+                    let wake_order = if final_order < r.global_max_order && ring.can_expand() {
+                        r.global_max_order
+                    } else {
+                        final_order
+                    };
+                    crate::async_alloc::wake_containing_secondary_panic(|| {
+                        wake_handle.wake(wake_order);
+                    });
                 }
                 #[cfg(not(feature = "async-alloc"))]
                 let _ = final_order;
-                if ring.has_quiesce_candidate() {
-                    r.maybe_quiesce();
-                }
             }
         }
     }

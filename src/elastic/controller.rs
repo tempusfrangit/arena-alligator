@@ -71,7 +71,6 @@ pub(crate) enum TeardownWake {
         wake_handle: crate::async_alloc::WakeHandle,
         waiting: Arc<AtomicUsize>,
     },
-    #[allow(dead_code)]
     Buddy {
         wake_handle: crate::async_alloc::BuddyWakeHandle,
         waiting: Arc<AtomicUsize>,
@@ -89,7 +88,7 @@ impl TeardownWake {
                 waiting,
             } => {
                 if waiting.load(Ordering::SeqCst) > 0 {
-                    wake_handle.wake();
+                    crate::async_alloc::wake_containing_secondary_panic(|| wake_handle.wake());
                 }
             }
             TeardownWake::Buddy {
@@ -98,7 +97,9 @@ impl TeardownWake {
                 global_max_order,
             } => {
                 if waiting.load(Ordering::SeqCst) > 0 {
-                    wake_handle.wake(*global_max_order);
+                    crate::async_alloc::wake_containing_secondary_panic(|| {
+                        wake_handle.wake(*global_max_order);
+                    });
                 }
             }
         }
@@ -116,6 +117,7 @@ struct ControllerCounters {
     /// can check `has_quiesce_candidate()` / `can_expand()` with a single
     /// Acquire load without upgrading `RingWeak<RingController>`.
     alloc_top: CacheAligned<AtomicUsize>,
+    #[cfg(feature = "async-alloc")]
     max_rings: usize,
     quiescing_rings: AtomicUsize,
     draining_capacity: AtomicUsize,
@@ -166,6 +168,7 @@ impl ControllerCounters {
         }
         Self {
             alloc_top: CacheAligned(AtomicUsize::new(0)),
+            #[cfg(feature = "async-alloc")]
             max_rings,
             quiescing_rings: AtomicUsize::new(0),
             draining_capacity: AtomicUsize::new(0),
@@ -310,7 +313,7 @@ impl<R: ElasticRing> ManagedRing<R> {
 
     /// Returns `true` when `alloc_top + 1 < max_rings` (additional rings can
     /// still be opened or provisioned).
-    #[allow(dead_code)]
+    #[cfg(feature = "async-alloc")]
     #[inline]
     pub(crate) fn can_expand(&self) -> bool {
         self.drop_hook.counters.alloc_top.0.load(Ordering::Acquire) + 1
@@ -456,6 +459,9 @@ impl<R: ElasticRing, F: FnOnce()> Drop for ProvisionGuard<'_, R, F> {
                     .swap(false, Ordering::Relaxed)
             };
             if had_contention && let Some(on_abort) = self.on_abort.take() {
+                #[cfg(feature = "async-alloc")]
+                crate::async_alloc::wake_containing_secondary_panic(on_abort);
+                #[cfg(not(feature = "async-alloc"))]
                 on_abort();
             }
         }
