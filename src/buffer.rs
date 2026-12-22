@@ -1,5 +1,4 @@
 use core::fmt;
-use core::mem::ManuallyDrop;
 
 use bytes::buf::UninitSlice;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -20,13 +19,12 @@ use crate::handle::BufferHandle;
 ///
 /// Dropping without freezing returns the slot to the arena.
 pub struct Buffer {
-    allocation: ManuallyDrop<Allocation>,
+    allocation: Option<Allocation>,
     pub(crate) ptr: *mut u8,
     pub(crate) auto_spill: bool,
     pub(crate) offset: usize,
     pub(crate) capacity: usize,
     pub(crate) len: usize,
-    pub(crate) released: bool,
     pub(crate) spilled: Option<BytesMut>,
 }
 
@@ -44,13 +42,12 @@ impl Buffer {
         capacity: usize,
     ) -> Self {
         Self {
-            allocation: ManuallyDrop::new(allocation),
+            allocation: Some(allocation),
             ptr,
             auto_spill,
             offset,
             capacity,
             len: 0,
-            released: false,
             spilled: None,
         }
     }
@@ -81,6 +78,17 @@ impl Buffer {
     /// Whether this buffer has spilled to the heap.
     pub fn is_spilled(&self) -> bool {
         self.spilled.is_some()
+    }
+
+    /// Borrow per-ring metadata attached by a custom elastic ring provider, if
+    /// this buffer is backed by an elastic ring with metadata of type `M`.
+    ///
+    /// Returns `None` for non-elastic arenas, default-provisioned elastic
+    /// rings, buffers that have spilled to the heap, or if `M` does not match
+    /// the stored metadata type.
+    #[inline]
+    pub fn ring_meta<M: 'static>(&self) -> Option<&M> {
+        self.allocation.as_ref()?.ring_meta()
     }
 
     /// Try to append `data`. Returns `Err` with remaining/requested sizes if it won't fit.
@@ -135,21 +143,20 @@ impl Buffer {
             return spilled.freeze();
         }
 
-        self.allocation.record_frozen();
+        let Some(allocation) = self.allocation.take() else {
+            return Bytes::new();
+        };
+        allocation.record_frozen();
         if self.len == 0 {
             // Release the slot immediately rather than pinning arena capacity
             // behind an empty Bytes handle.
-            drop(self);
+            allocation.release();
             return Bytes::new();
         }
 
         let ptr = self.ptr;
-        // SAFETY: allocation is valid and taken exactly once during freeze.
-        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
         let offset = self.offset;
         let len = self.len;
-
-        core::mem::forget(self);
 
         let handle = BufferHandle::new(allocation, ptr, offset, len);
         Bytes::from_owner(handle)
@@ -170,18 +177,22 @@ impl Buffer {
         let src = unsafe { core::slice::from_raw_parts(self.ptr.add(self.offset), self.len) };
         buffer.extend_from_slice(src);
 
-        self.allocation.record_spill();
-        // A custom waiter may unwind after release has returned the slot to the arena.
+        // Commit the heap-backed state and take `allocation` BEFORE releasing
+        // so: (a) a custom waiter unwinding during `release()` never leaves
+        // `Buffer` pointing at freed arena memory, and (b) dropping
+        // `allocation` immediately releases any quiescing elastic ring.
         self.spilled = Some(buffer);
-        self.released = true;
-        self.allocation.release();
+        if let Some(allocation) = self.allocation.take() {
+            allocation.record_spill();
+            allocation.release();
+        }
     }
 }
 
 impl fmt::Debug for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Buffer")
-            .field("allocation", &*self.allocation)
+            .field("allocation", &self.allocation)
             .field("offset", &self.offset)
             .field("capacity", &self.capacity)
             .field("len", &self.len)
@@ -191,9 +202,7 @@ impl fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: freeze forgets the buffer after moving its allocation.
-        let allocation = unsafe { ManuallyDrop::take(&mut self.allocation) };
-        if !self.released {
+        if let Some(allocation) = self.allocation.take() {
             allocation.release();
         }
     }

@@ -153,6 +153,23 @@ impl BuddyGeometry {
     pub(crate) fn cap_capacity(&self) -> bool {
         self.cap_capacity
     }
+
+    /// Snap `scaled_total` up to the next valid power-of-two multiple of
+    /// `self.min_block_size`, preserving `min_block_size`, `alignment`, and
+    /// `cap_capacity` for elastic buddy ring scaling.
+    pub(crate) fn with_scaled_total(self, scaled_total: usize) -> Result<Self, BuildError> {
+        let (total, max_order) = snap_to_valid_geometry(scaled_total, self.min_block_size)?;
+        if max_order >= usize::BITS as usize {
+            return Err(BuildError::SizeOverflow);
+        }
+        Ok(Self {
+            total_size: total,
+            min_block_size: self.min_block_size,
+            max_order,
+            alignment: self.alignment,
+            cap_capacity: self.cap_capacity,
+        })
+    }
 }
 
 /// Snap `total_hint` up to the nearest valid buddy geometry for `min_block`.

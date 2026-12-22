@@ -39,6 +39,12 @@ pub enum BuildError {
     ZeroUsableSlots,
     /// Null pointer provided to `from_raw`.
     NullPointer,
+    /// Elastic ring policy parameters are out of range or inconsistent.
+    InvalidElasticPolicy,
+    /// Backing memory or metadata allocation returned out-of-memory.
+    OutOfMemory,
+    /// A custom elastic ring provisioning callback returned an error.
+    ProviderFailed,
 }
 
 impl fmt::Display for BuildError {
@@ -59,6 +65,11 @@ impl fmt::Display for BuildError {
                 write!(f, "no usable slots fit in the provided backing memory")
             }
             BuildError::NullPointer => write!(f, "null pointer provided to from_raw"),
+            BuildError::InvalidElasticPolicy => {
+                write!(f, "invalid elastic ring policy thresholds")
+            }
+            BuildError::OutOfMemory => write!(f, "arena memory allocation failed (out of memory)"),
+            BuildError::ProviderFailed => write!(f, "custom ring provisioning callback failed"),
         }
     }
 }
@@ -139,6 +150,10 @@ mod tests {
         assert_eq!(
             BuildError::NullPointer.to_string(),
             "null pointer provided to from_raw"
+        );
+        assert_eq!(
+            BuildError::InvalidElasticPolicy.to_string(),
+            "invalid elastic ring policy thresholds"
         );
     }
 
